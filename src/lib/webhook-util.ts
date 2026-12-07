@@ -21,6 +21,19 @@ export const WEBHOOK_EVENTS = [
   'order.created',
   'order.status_changed',
   /**
+   * A refund and the credit memo that documents it (lib/commerce/invoice-records.ts).
+   * `{ order_id, refund_id, amount_minor, memo_amount_minor, currency, memo_id,
+   * memo_number, memo_url }` — `amount_minor` is the REFUND's amount,
+   * `memo_amount_minor` what this memo credits (they differ only when one
+   * refund is split over several invoices); `memo_number` is the memo's document number (core's, or its
+   * issuer's; null while an issuer has not answered), `memo_url` its PDF
+   * (staff, or an API key with `orders:read`). Fired once per memo, when the
+   * memo is made: at the refund when the order has a final invoice, else when
+   * one is finalised. With several invoices on one order a refund can reach
+   * more than one, and then fires once per memo.
+   */
+  'order.refund_issued',
+  /**
    * A coupon use counted by a placed order. `{ code, coupon_id, order_id,
    * email_hash }` — the buyer as a SHA-256 of the lower-cased address
    * (`couponEmailKey`), never the address itself. A cancellation before

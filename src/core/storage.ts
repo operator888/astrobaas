@@ -13,6 +13,7 @@
 import type { AuditQuery } from './audit-query';
 import type { PostQuery, PagedResult } from './post-query';
 import type { ContentChangeQuery, ContentChangePage } from './change-feed';
+import type { DownloadLogQuery, DownloadLogPage } from './download-log-query';
 import type {
   ShippingMethodRecord,
   CouponRecord,
@@ -37,6 +38,8 @@ import type {
   ContactMessage,
   Subscriber,
   ConsentLedgerRow,
+  DownloadLogRow,
+  DownloadOutcome,
   CustomEntity,
   PluginDataRecord,
   RedirectRule,
@@ -174,6 +177,27 @@ export type OrderTimelineWrite =
 export type OrderInvoiceRecordsWrite = OrderTagsWrite;
 
 /**
+ * One number to take from a named counter in
+ * `compareAndSetOrderInvoiceRecordsNumbered`. The number is
+ * `max(counter + 1, start)`; two entries naming one counter take two
+ * consecutive numbers.
+ */
+export interface DocumentCounterClaim {
+  /** The counter, e.g. `invoice_number:invoice:2026`. Shares the `nextSequence` namespace. */
+  name: string;
+  /** The smallest number this counter may hand out (the shop's starting number). */
+  start: number;
+  /** Other counters raised to at least the number taken, in the same atomic step. */
+  also?: readonly string[];
+}
+
+/** What `compareAndSetOrderInvoiceRecordsNumbered` found. `numbers` are the ones written. */
+export type OrderInvoiceRecordsNumberedWrite =
+  | { outcome: 'applied'; order: Order; numbers: number[] }
+  | { outcome: 'changed' }
+  | { outcome: 'missing' };
+
+/**
  * The order fields `compareAndSetOrderField` may write. A closed list, because
  * the field name becomes a JSON path in SQL and because each field here has
  * exactly one owning module that does its read-modify-write through it:
@@ -295,6 +319,12 @@ export interface Storage {
 
   // Commerce — orders
   getOrders(): Promise<Order[]>;
+  /**
+   * The orders with these ids, in no particular order; unknown ids are
+   * skipped. One read for many — what a report naming hundreds of orders uses
+   * instead of a getOrder per row.
+   */
+  getOrdersByIds(ids: readonly string[]): Promise<Order[]>;
   getOrder(id: string): Promise<Order | null>;
   createOrder(o: Omit<Order, 'id' | 'created_at' | 'updated_at'>): Promise<Order>;
   updateOrder(id: string, updates: Partial<Order>): Promise<Order | null>;
@@ -406,6 +436,31 @@ export interface Storage {
   compareAndSetOrderInvoiceRecords(
     id: string, expected: unknown, next: readonly InvoiceDocument[],
   ): Promise<OrderInvoiceRecordsWrite>;
+
+  /**
+   * `compareAndSetOrderInvoiceRecords`, taking document NUMBERS from named
+   * counters in the SAME atomic step — the gapless half of invoice numbering.
+   *
+   * The counters are read, `build(numbers)` makes the records that carry
+   * them, and the records AND the counters are written together, or neither
+   * is. So a number is consumed exactly when a record carrying it is stored:
+   * a lost race (`changed`) takes no number, and two writers never take one
+   * number twice. lowdb and doc-blob: one locked() hold. Relational: one
+   * write transaction (`client.batch`) whose order UPDATE is conditional on
+   * the counters still holding what was read, and whose counter UPDATEs are
+   * conditional on that order UPDATE having landed.
+   *
+   * `build` must be pure: it may be called more than once.
+   */
+  compareAndSetOrderInvoiceRecordsNumbered(
+    id: string,
+    expected: unknown,
+    counters: readonly DocumentCounterClaim[],
+    build: (numbers: number[]) => InvoiceDocument[],
+  ): Promise<OrderInvoiceRecordsNumberedWrite>;
+
+  /** The current value of a `nextSequence` counter (0 when never used). Read-only. */
+  peekSequence(name: string): Promise<number>;
 
   /**
    * ATOMICALLY replace an order's stored `timeline`, but only while the stored
@@ -549,6 +604,23 @@ export interface Storage {
    * `erased_at` is set. Returns how many rows were rewritten.
    */
   pseudonymiseConsentRows(email: string, replacement: string, erasedAt: string): Promise<number>;
+
+  // The download log (src/lib/commerce/download-log.ts): one row per download
+  // attempt. Its own collection on every driver, never a custom entity (whose
+  // writes land in the public change feed) and never on the order (which
+  // capped it at 50). Query semantics: core/download-log-query.ts.
+  /** Insert one row. A row whose id already exists is left as it is; returns false then. */
+  appendDownloadLog(row: DownloadLogRow): Promise<boolean>;
+  /** Insert many rows in ONE write (insert-or-ignore on the id each). Returns how many were new. */
+  appendDownloadLogRows(rows: readonly DownloadLogRow[]): Promise<number>;
+  /** One page, newest first by (at, id). */
+  queryDownloadLog(query: DownloadLogQuery): Promise<DownloadLogPage>;
+  /** How many rows match the query's filters (cursor and limit ignored), per outcome. */
+  countDownloadLog(query: DownloadLogQuery): Promise<Partial<Record<DownloadOutcome, number>>>;
+  /** The erasure: drop ip/ua from every row of these orders, set `erased_at`. Returns rows changed. */
+  scrubDownloadLog(orderIds: readonly string[], erasedAt: string): Promise<number>;
+  /** Retention: delete every row with `at` before this ISO time. Returns rows deleted. */
+  purgeDownloadLog(before: string): Promise<number>;
 
   // Plugins
   getPlugins(): Promise<PluginRecord[]>;

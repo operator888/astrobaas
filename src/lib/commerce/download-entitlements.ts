@@ -43,6 +43,14 @@
  * is counted when it is GRANTED, before a byte is sent — an interrupted
  * transfer uses one of the downloads.
  *
+ * ## The log
+ *
+ * Every attempt — served or refused — is a row in the download log, its own
+ * collection (download-log.ts). The order keeps only the summary: the counts
+ * and `last_download_at`. Orders from before the log stored the newest 50
+ * downloads on the entitlement (`log`); migration 18 moved those into the
+ * collection.
+ *
  * ## Links
  *
  * A link is `/api/downloads/<token>`, the token an HMAC (the same purpose-
@@ -71,13 +79,21 @@ import { signPurposeToken, verifyPurposeToken } from '../auth';
 import { settingBool, settingInt, settingStr, settingsMap } from '../settings-map';
 import { isErased } from './order-lookup';
 import { escapeHtml as esc } from '../escape-html';
-import { readPrivateFileMeta } from '../media/private-files';
+import { emailStrings } from './email-strings';
+import { emailDate, resolveEmailLocale } from '../email-locale';
+import { storedTemplateValue } from '../email-templates';
+import { emailLayoutHtml, emailFooterText, buttonHtml } from '../email-layout';
+import { customerName, safeRender } from './order-confirmation';
+import { readPrivateFileMeta, openPrivateFileStream } from '../media/private-files';
+import { recordDownloadAttempt } from './download-log';
+import type { RequestClient } from '../client-address';
+
+export { measureDownloadSize, withDownloadSizes } from './download-files';
 import {
   DOWNLOAD_EXPIRY_DAYS_MAX, DOWNLOAD_LIMIT_MAX, normalizeDownloads, privateDownloadId,
 } from '../product-fields';
 import {
-  ENTITLEMENT_LOG_MAX,
-  type DownloadEntitlement, type DownloadLogEntry, type EntitlementRevokeReason,
+  type DownloadEntitlement, type DownloadOutcome, type EntitlementRevokeReason,
   type Order, type OrderStatus, type Product, type ProductDownload,
 } from '../../core/models';
 
@@ -349,11 +365,37 @@ export async function afterOrderStatusChange(order: Order): Promise<Order> {
   }
 }
 
-export type StaffAction = 'revoke' | 'restore' | 'reset' | 'grant';
+export type StaffAction = 'revoke' | 'restore' | 'reset' | 'grant' | 'extend' | 'resend';
 
 export type StaffActionResult =
-  | { ok: true; order: Order; entitlements: DownloadEntitlement[] }
-  | { ok: false; status: 404 | 409 | 422 | 503; message: string };
+  | { ok: true; order: Order; entitlements: DownloadEntitlement[]; sent?: boolean }
+  | { ok: false; status: 404 | 409 | 422 | 429 | 503; message: string };
+
+export interface ExtendOptions {
+  /** Days added to the expiry, counted from the later of now and the current expiry. */
+  days?: number;
+  /** Downloads added to the per-file limit. */
+  downloads?: number;
+}
+
+/**
+ * The entitlement after an `extend`. Pure. An entitlement that never expires
+ * or has no limit is unchanged in that respect — there is nothing to extend.
+ * An expired one is extended from NOW, so "7 more days" means seven days the
+ * buyer can actually use.
+ */
+export function extendedEntitlement(e: DownloadEntitlement, opts: ExtendOptions, now: number): DownloadEntitlement {
+  const next = { ...e };
+  if (opts.days && e.expires_at) {
+    const parsed = Date.parse(e.expires_at);
+    const from = Math.max(now, Number.isFinite(parsed) ? parsed : now);
+    next.expires_at = new Date(from + opts.days * 86_400_000).toISOString();
+  }
+  if (opts.downloads && e.download_limit !== null) {
+    next.download_limit = Math.min(DOWNLOAD_LIMIT_MAX, e.download_limit + opts.downloads);
+  }
+  return next;
+}
 
 /**
  * A staff action on one entitlement — `revoke`, `restore` (undo a revocation
@@ -366,7 +408,9 @@ export async function staffEntitlementAction(
   action: StaffAction,
   entitlementId?: string,
   now: number = Date.now(),
+  extend: ExtendOptions = {},
 ): Promise<StaffActionResult> {
+  if (action === 'resend') return resendDownloadLinks(orderId);
   if (action === 'grant') {
     const r = await reconcileEntitlements(orderId, now);
     if (!r.order) return { ok: false, status: 404, message: 'Order not found' };
@@ -392,6 +436,10 @@ export async function staffEntitlementAction(
     } else if (action === 'reset') {
       if (e.download_count === 0 && !(e.file_counts ?? []).some((n) => n > 0)) return { ok: true, order, entitlements: current };
       updated = { ...e, download_count: 0, file_counts: (e.files ?? []).map(() => 0) };
+    } else if (action === 'extend') {
+      if (!extend.days && !extend.downloads) return { ok: false, status: 422, message: 'extend needs days or downloads' };
+      updated = extendedEntitlement(e, extend, now);
+      if (JSON.stringify(updated) === JSON.stringify(e)) return { ok: true, order, entitlements: current };
     } else {
       return { ok: false, status: 422, message: 'Unknown action' };
     }
@@ -447,9 +495,24 @@ export function downloadPath(token: string): string {
 export type DownloadRefusal =
   | 'link_invalid' | 'not_available' | 'revoked' | 'expired' | 'limit_reached' | 'file_missing' | 'busy';
 
+/** Where a refusal happened — what the download log needs to attribute it. */
+export interface ClaimContext {
+  orderId: string;
+  entitlementId: string;
+  fileIndex: number;
+  entitlement?: DownloadEntitlement;
+  /** The order was erased: the attempt is logged without ip/ua. */
+  erased?: boolean;
+}
+
 export type ClaimResult =
-  | { ok: true; file: ProductDownload; entitlement: DownloadEntitlement; order: Order }
-  | { ok: false; code: DownloadRefusal; status: number; message: string };
+  | { ok: true; file: ProductDownload; entitlement: DownloadEntitlement; order: Order; fileIndex: number }
+  | {
+    ok: false; code: DownloadRefusal; status: number; message: string;
+    /** The log outcome; null/absent = not logged (a forged or expired signature). */
+    outcome?: DownloadOutcome | null;
+    context?: ClaimContext;
+  };
 
 const REFUSALS: Record<DownloadRefusal, { status: number; message: string }> = {
   link_invalid: { status: 403, message: 'This download link is invalid or has expired. Open your receipt for a fresh link.' },
@@ -481,54 +544,122 @@ export async function resolveEntitlementFile(ent: DownloadEntitlement, fileIndex
 /**
  * Check a link and COUNT the download — one step, compare-and-set, so two
  * downloads at once can never both take the last one. Returns the file to
- * serve; the caller streams or redirects.
+ * serve; the caller streams or redirects. Writes no log row: `serveDownload`
+ * does, once it knows how the attempt ended.
  */
 export async function claimDownload(
   token: string | null | undefined,
-  ip: string | null | undefined,
   now: number = Date.now(),
 ): Promise<ClaimResult> {
   const claims = readDownloadToken(token);
-  if (!claims) return refusal('link_invalid');
+  if (!claims) return { ...refusal('link_invalid'), outcome: null };
+  const base: ClaimContext = { orderId: claims.orderId, entitlementId: claims.entitlementId, fileIndex: claims.fileIndex };
+  // What the buyer sees, and what the log records. A missing order and an
+  // unpaid one both read `not_available` to the buyer — telling them apart
+  // would confirm which orders exist — but the log says which it was.
+  const refuse = (code: DownloadRefusal, outcome: DownloadOutcome, context: ClaimContext = base): ClaimResult =>
+    ({ ...refusal(code), outcome, context });
+  let last: ClaimContext = base;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     const order = (await LocalDB.getOrder(claims.orderId)) as Order | null;
-    if (!order || isErased(order)) return refusal('not_available');
+    if (!order) return refuse('not_available', 'not_found');
+    if (isErased(order)) return refuse('not_available', 'not_found', { ...base, erased: true });
     const current = Array.isArray(order.entitlements) ? order.entitlements : [];
     const idx = current.findIndex((e) => e.id === claims.entitlementId);
-    if (idx < 0) return refusal('not_available');
+    if (idx < 0) return refuse('not_available', 'not_found');
     const ent = current[idx];
+    const ctx: ClaimContext = { ...base, entitlement: ent };
+    last = ctx;
+    // A refunded or cancelled order reads as `revoked` (entitlementState).
     const state = entitlementState(ent, order, now);
-    if (state === 'inactive') return refusal('not_available');
-    if (state === 'revoked') return refusal('revoked');
-    if (state === 'expired') return refusal('expired');
-    if (state === 'exhausted') return refusal('limit_reached');
+    if (state === 'inactive') return refuse('not_available', 'not_available', ctx);
+    if (state === 'revoked') return refuse('revoked', 'revoked', ctx);
+    if (state === 'expired') return refuse('expired', 'expired', ctx);
+    if (state === 'exhausted') return refuse('limit_reached', 'limit_reached', ctx);
     // The limit is per file: this file's own count decides.
     if (ent.download_limit !== null && fileDownloadCount(ent, claims.fileIndex) >= ent.download_limit) {
-      return refusal('limit_reached');
+      return refuse('limit_reached', 'limit_reached', ctx);
     }
     const file = await resolveEntitlementFile(ent, claims.fileIndex);
-    if (!file) return refusal('file_missing');
+    if (!file) return refuse('file_missing', 'file_missing', ctx);
     // A private file that is gone is refused BEFORE it is counted: a buyer
     // must not spend a download on a file the shop lost.
     const pf = privateDownloadId(file.url);
-    if (pf && !(await readPrivateFileMeta(pf))) return refusal('file_missing');
+    if (pf && !(await readPrivateFileMeta(pf))) return refuse('file_missing', 'file_missing', ctx);
 
-    const entry: DownloadLogEntry = { at: new Date(now).toISOString(), file: ent.files[claims.fileIndex]?.name ?? file.name };
-    if (ip) entry.ip = String(ip).slice(0, 64);
-    const log = [...(Array.isArray(ent.log) ? ent.log : []), entry].slice(-ENTITLEMENT_LOG_MAX);
     const fileCounts = (ent.files ?? []).map((_, i) => fileDownloadCount(ent, i));
     fileCounts[claims.fileIndex] = (fileCounts[claims.fileIndex] ?? 0) + 1;
+    // The summary stays on the order; the history is the download log. A
+    // legacy `log` (before migration 18) is carried as it is, never appended to.
     const updated: DownloadEntitlement = {
-      ...ent, download_count: (ent.download_count || 0) + 1, file_counts: fileCounts, log,
+      ...ent, download_count: (ent.download_count || 0) + 1, file_counts: fileCounts,
+      last_download_at: new Date(now).toISOString(),
     };
     const next = current.slice();
     next[idx] = updated;
     const w = await LocalDB.compareAndSetOrderField(order.id, 'entitlements', (order as { entitlements?: unknown }).entitlements, next);
-    if (w.outcome === 'applied') return { ok: true, file, entitlement: updated, order: w.order };
-    if (w.outcome === 'missing') return refusal('not_available');
+    if (w.outcome === 'applied') return { ok: true, file, entitlement: updated, order: w.order, fileIndex: claims.fileIndex };
+    if (w.outcome === 'missing') return refuse('not_available', 'not_found', ctx);
     // 'changed': another download (or a staff action) landed; decide again.
   }
-  return refusal('busy');
+  return refuse('busy', 'busy', last);
+}
+
+/** What the download route sends. */
+export type ServeResult =
+  | { kind: 'stream'; stream: ReadableStream<Uint8Array>; size: number; mimeType: string; filename: string }
+  | { kind: 'redirect'; location: string }
+  | { kind: 'refuse'; code: DownloadRefusal };
+
+/**
+ * The whole download: check and count the link (claimDownload), open the
+ * file, and LOG the attempt — served or refused — with the requester's
+ * address and browser as `requestClient(locals)` gives them. The route only
+ * turns the result into a Response. A refusal never names a file's location,
+ * and the log row names the file by its listed name only.
+ */
+export async function serveDownload(
+  token: string | null | undefined,
+  client: Pick<RequestClient, 'ip' | 'ua'> | null,
+  now: number = Date.now(),
+): Promise<ServeResult> {
+  const claim = await claimDownload(token, now);
+  if (!claim.ok) {
+    if (claim.outcome && claim.context) {
+      await recordDownloadAttempt({
+        orderId: claim.context.orderId,
+        entitlement: claim.context.entitlement ?? null,
+        entitlementId: claim.context.entitlementId,
+        fileIndex: claim.context.fileIndex,
+        outcome: claim.outcome,
+        client,
+        erased: claim.context.erased,
+        now,
+      });
+    }
+    return { kind: 'refuse', code: claim.code };
+  }
+  const attempt = { orderId: claim.order.id, entitlement: claim.entitlement, fileIndex: claim.fileIndex, client, now };
+  const { file } = claim;
+  const pfId = privateDownloadId(file.url);
+  if (pfId) {
+    const meta = await readPrivateFileMeta(pfId);
+    const opened = meta ? await openPrivateFileStream(meta) : null;
+    if (!meta || !opened) {
+      // Counted already: the file vanished between the check and the open.
+      // Logged as the failure it was; the private id goes to the server log only.
+      console.error(`[downloads] private file ${pfId} for entitlement ${claim.entitlement.id} is missing`);
+      await recordDownloadAttempt({ ...attempt, outcome: 'file_missing' });
+      return { kind: 'refuse', code: 'file_missing' };
+    }
+    const ext = meta.rel.split('.').pop() ?? '';
+    const filename = /\.[a-z0-9]{2,5}$/i.test(file.name) || !ext ? file.name : `${file.name}.${ext}`;
+    await recordDownloadAttempt({ ...attempt, outcome: 'success', bytes: opened.size, delivery: 'stream' });
+    return { kind: 'stream', stream: opened.stream, size: opened.size, mimeType: meta.mime_type, filename };
+  }
+  // https or own media: the buyer is sent there; the bytes come from that host.
+  await recordDownloadAttempt({ ...attempt, outcome: 'success', delivery: 'redirect' });
+  return { kind: 'redirect', location: file.url };
 }
 
 /* ----------------------------------------------------------- the buyer --- */
@@ -538,6 +669,8 @@ export interface BuyerDownloadFile {
   href: string | null;
   /** Downloads left for this file; null = unlimited. */
   remaining: number | null;
+  /** The file's size in bytes, when known (ProductDownload.size_bytes). */
+  size_bytes?: number;
 }
 export interface BuyerDownload {
   name: string;
@@ -573,6 +706,7 @@ export function buyerDownloads(
             ? `${base}${downloadPath(makeDownloadToken(order.id, ent, i, linkTtlHours * 3_600_000, now))}`
             : null,
           remaining: left,
+          ...(typeof f.size_bytes === 'number' ? { size_bytes: f.size_bytes } : {}),
         };
       }),
       remaining: remainingDownloads(ent),
@@ -599,11 +733,13 @@ export async function orderHasDownloadableLines(order: Order): Promise<boolean> 
 export function anonymisedEntitlements(ents: DownloadEntitlement[] | undefined, now: number = Date.now()): DownloadEntitlement[] | undefined {
   if (!Array.isArray(ents) || ents.length === 0) return undefined;
   const at = new Date(now).toISOString();
+  // The download log's own rows are scrubbed separately (scrubDownloadLog);
+  // a legacy on-order log, if migration 18 has not removed it yet, loses its IPs here.
   return ents.map((e) => ({
     ...e,
     revoked_at: e.revoked_at ?? at,
     revoked_reason: 'erased' as const,
-    log: (Array.isArray(e.log) ? e.log : []).map(({ at: when, file }) => ({ at: when, file })),
+    ...(Array.isArray(e.log) ? { log: e.log.map(({ at: when, file }) => ({ at: when, file })) } : {}),
   }));
 }
 
@@ -613,46 +749,91 @@ export interface DownloadsReadyEmail { to: string; subject: string; text: string
 
 const headerSafe = (v: string) => v.replace(/[\r\n]+/g, ' ').trim();
 
+
+export interface DownloadsReadyOptions {
+  siteTitle?: string;
+  /** Public site origin, for the footer link. */
+  siteUrl?: string;
+  receiptLink?: string;
+  /** Staff asked for it again: the email says so. */
+  resend?: boolean;
+  /** The email language (lib/email-locale.ts). Default English. */
+  locale?: string;
+  /** The stored `downloads_ready` template for that language. Absent = built-in. */
+  template?: unknown;
+  warn?: (message: string) => void;
+}
+
 /**
  * The "your downloads are ready" email. Pure. Lists the files and links to
  * the receipt's downloads section — never a counted link (see the header).
  * Returns null when there is no address or no receipt link to send.
+ *
+ * The prose is a template (`downloads_ready`, per language); the file list,
+ * the link to the receipt and the "sent again" note are blocks rendered here.
  */
 export function buildDownloadsReadyEmail(
-  order: Pick<Order, 'email' | 'number' | 'id'>,
+  order: Pick<Order, 'email' | 'number' | 'id'> & Partial<Pick<Order, 'name' | 'billing_address' | 'shipping_address'>>,
   ents: readonly DownloadEntitlement[],
-  opts: { siteTitle?: string; receiptLink?: string },
+  opts: DownloadsReadyOptions,
 ): DownloadsReadyEmail | null {
   const to = String(order.email ?? '').trim();
   if (!to || !to.includes('@') || !opts.receiptLink || ents.length === 0) return null;
-  const shop = headerSafe(opts.siteTitle?.trim() || 'Your order');
+  const locale = opts.locale || 'en';
+  const S = emailStrings(locale);
+  const shop = headerSafe(opts.siteTitle?.trim() || S.fallbackShop);
   const number = headerSafe(String(order.number ?? order.id ?? ''));
+  const siteUrl = opts.siteUrl ? opts.siteUrl.replace(/\/+$/, '') : '';
   const link = `${opts.receiptLink}#downloads`;
   const terms = (e: DownloadEntitlement) => {
     const parts: string[] = [];
-    if (e.download_limit !== null) parts.push(`${e.download_limit} download${e.download_limit === 1 ? '' : 's'} per file`);
-    if (e.expires_at) parts.push(`until ${e.expires_at.slice(0, 10)}`);
+    if (e.download_limit !== null) parts.push(S.downloadsPerFile(e.download_limit));
+    if (e.expires_at) parts.push(S.downloadsUntil(emailDate(e.expires_at, locale) || e.expires_at.slice(0, 10)));
     return parts.length ? ` (${parts.join(', ')})` : '';
   };
-  const text = [
-    `Your downloads for order ${number} are ready.`,
-    ``,
-    ...ents.flatMap((e) => [`${e.name}${terms(e)}`, ...e.files.map((f) => `  - ${f.name}`)]),
-    ``,
-    `Download them from your receipt: ${link}`,
-    `Each link there is valid for a limited time; open the receipt again for fresh ones.`,
-    ``,
-    shop,
-  ].join('\n');
-  const html = [
-    `<p>Your downloads for order <strong>${esc(number)}</strong> are ready.</p>`,
-    ...ents.map((e) => `<p><strong>${esc(e.name)}</strong>${esc(terms(e))}</p><ul>${e.files.map((f) => `<li>${esc(f.name)}</li>`).join('')}</ul>`),
-    `<p><a href="${esc(link)}">Download your files</a></p>`,
-    `<p>Each link there is valid for a limited time; open the receipt again for fresh ones.</p>`,
-    `<p>${esc(shop)}</p>`,
-  ].join('\n');
-  return { to, subject: headerSafe(`${shop} — your downloads for order ${number}`), text, html };
+  const listText = ents.flatMap((e) => [`${e.name}${terms(e)}`, ...e.files.map((f) => `  - ${f.name}`)]).join('\n');
+  const listHtml = ents
+    .map((e) => `<p style="margin:0 0 4px"><strong>${esc(e.name)}</strong>${esc(terms(e))}</p>`
+      + `<ul style="margin:0 0 16px;padding-left:20px">${e.files.map((f) => `<li>${esc(f.name)}</li>`).join('')}</ul>`)
+    .join('');
+
+  const rendered = safeRender('downloads_ready', {
+    site_title: shop,
+    site_url: siteUrl,
+    order_number: number,
+    customer_name: customerName(order),
+    resend_note: opts.resend ? S.downloadsResend : '',
+    downloads_list: listText,
+    download_link: `${S.downloadsFromReceipt}: ${link}`,
+  }, opts.template, {
+    locale,
+    warn: opts.warn,
+    htmlBlocks: {
+      resend_note: opts.resend ? `<p style="margin:0 0 16px;line-height:1.55">${esc(S.downloadsResend)}</p>` : '',
+      downloads_list: listHtml,
+      download_link: buttonHtml(link, S.downloadsButtonFiles),
+    },
+  });
+  const footer = { shop, siteUrl, replyNote: S.replyNote };
+  return {
+    to,
+    subject: headerSafe(rendered.subject),
+    text: `${rendered.text}\n\n${emailFooterText(footer)}`,
+    html: emailLayoutHtml({ lang: rendered.locale, ...footer, bodyHtml: rendered.html ?? '' }),
+  };
 }
+
+/** The options the two senders share: language, stored template, links. */
+function downloadsEmailContext(settings: Record<string, unknown>) {
+  const locale = resolveEmailLocale(settings);
+  return {
+    siteTitle: settingStr(settings.site_title) || undefined,
+    siteUrl: settingStr(settings.site_url) || settingStr(process.env.SITE_URL) || undefined,
+    locale,
+    template: storedTemplateValue('downloads_ready', locale, settings),
+  };
+}
+
 
 /** Emails of this kind one address may receive per hour. */
 export const DOWNLOAD_EMAILS_PER_RECIPIENT_PER_HOUR = 5;
@@ -672,7 +853,7 @@ export async function notifyDownloadsReady(order: Order, granted: readonly Downl
     if (!origin) return;
     const { receiptUrl } = await import('./receipt');
     const msg = buildDownloadsReadyEmail(order, granted, {
-      siteTitle: settingStr(settings.site_title) || undefined,
+      ...downloadsEmailContext(settings),
       receiptLink: receiptUrl(origin, String(order.id)),
     });
     if (!msg) return;
@@ -685,6 +866,50 @@ export async function notifyDownloadsReady(order: Order, granted: readonly Downl
   } catch (err) {
     console.error('[downloads] email failed:', err instanceof Error ? err.message : err);
   }
+}
+
+/**
+ * Staff's "resend download links": email the buyer a FRESH receipt link
+ * (a newly signed receipt token), whose downloads section mints fresh signed
+ * download links each time it is opened.
+ *
+ * The email deliberately carries the receipt link and not the counted
+ * download links themselves — mail scanners fetch every link in a message and
+ * would spend the buyer's downloads (see the header). Through the configured
+ * transport (`sendEmail`), under the same per-recipient hourly budget as the
+ * automatic email. Unlike that one it does NOT follow
+ * `order_confirmation_enabled`: a person asked for this message.
+ */
+export async function resendDownloadLinks(orderId: string): Promise<StaffActionResult> {
+  const r = await reconcileEntitlements(orderId);
+  const order = r.order;
+  if (!order) return { ok: false, status: 404, message: 'Order not found' };
+  if (isErased(order)) return { ok: false, status: 409, message: 'This order was erased; nothing can be sent for it' };
+  const ents = order.entitlements ?? [];
+  const live = ents.filter((e) => entitlementState(e, order) === 'active');
+  if (!live.length) return { ok: false, status: 409, message: 'This order has no active downloads to send' };
+  const settings = await readSettings();
+  const origin = settingStr(settings.public_site_url) || settingStr(settings.site_url) || settingStr(process.env.SITE_URL);
+  if (!origin) return { ok: false, status: 422, message: 'Set the public site URL first: the email links to the receipt there' };
+  const { receiptUrl } = await import('./receipt');
+  const msg = buildDownloadsReadyEmail(order, live, {
+    ...downloadsEmailContext(settings),
+    receiptLink: receiptUrl(origin, String(order.id)),
+    resend: true,
+  });
+  if (!msg) return { ok: false, status: 422, message: 'The order has no email address to send to' };
+  const { sharedRateLimitStore } = await import('../rate-limit');
+  const digest = crypto.createHash('sha256').update(`downloads|${msg.to.toLowerCase()}`).digest('hex').slice(0, 32);
+  const budget = await sharedRateLimitStore().consume(`downloads-email:${digest}`, 3_600_000, DOWNLOAD_EMAILS_PER_RECIPIENT_PER_HOUR);
+  if (!budget.allowed) return { ok: false, status: 429, message: 'This address has been sent its download links several times this hour; try later' };
+  try {
+    const { sendEmail } = await import('../email');
+    await sendEmail(msg);
+  } catch (err) {
+    console.error('[downloads] resend failed:', err instanceof Error ? err.message : err);
+    return { ok: false, status: 503, message: 'The email could not be sent; check the email settings' };
+  }
+  return { ok: true, order, entitlements: ents, sent: true };
 }
 
 /** The shop defaults, read from storage. For routes and pages. */

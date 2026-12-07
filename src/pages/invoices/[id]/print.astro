@@ -1,0 +1,203 @@
+---
+/**
+ * `/invoices/{record id}/print` — an invoice or credit memo as a
+ * print-friendly HTML page, for the browser's own print dialogue.
+ *
+ *  - default: an A4 page;
+ *  - `?format=thermal`: an 80 mm receipt-printer roll (`@page { size: 80mm
+ *    auto }`, one narrow column, no VAT columns in the line list).
+ *
+ * The same two doors as the PDF route (/api/invoice-records/{id}/pdf): staff
+ * who may read orders, for any record; the buyer with their receipt token
+ * (`?token=`), for a FINAL record of that order. Everything else is the same
+ * 404, so the page is not an oracle for which records exist.
+ *
+ * It renders the record as it is — the archived PDF is the issued document;
+ * this is a view of the same record. Its heading and disclaimer follow the
+ * record's state exactly as the PDF's do (`invoiceHeading`).
+ *
+ * A record its ISSUER issued with its own PDF (the finance module's archived
+ * GoBD invoice, a myDATA provider's document) is that PDF, not a core
+ * layout of it: this page redirects to the PDF route, which serves the
+ * issuer's file — so no second rendering carrying the issuer's number exists.
+ */
+import { LocalDB } from '../../../lib/localdb';
+import { canReadCommerce } from '../../../lib/auth';
+import { settingsMap, settingStr } from '../../../lib/settings-map';
+import { formatMoney } from '../../../lib/money-format';
+import { publicStrings, fill } from '../../../lib/i18n/public-strings';
+import { readReceiptToken, receiptIsAvailable } from '../../../lib/commerce/receipt';
+import { findInvoiceDocument } from '../../../lib/commerce/invoice-records';
+import { invoiceHeading } from '../../../lib/commerce/invoice-pdf';
+import { documentNumberOf, invoicesOf, issuerPdfRedirect } from '../../../lib/commerce/invoice-records-rules';
+import { documentDay, resolveShopTimeZone, resolveTemplate } from '../../../lib/commerce/invoice-numbering';
+import { documentLocale } from '../../../lib/commerce/invoice-document';
+import type { InvoiceParty } from '../../../core/models';
+
+export const prerender = false;
+
+await LocalDB.init();
+Astro.response.headers.set('Cache-Control', 'no-store, private');
+Astro.response.headers.set('X-Robots-Tag', 'noindex, nofollow');
+
+const found = await findInvoiceDocument(String(Astro.params.id ?? ''));
+let allowed = false;
+if (found) {
+  const user = Astro.locals.user;
+  if (user && canReadCommerce(user.role)) allowed = true;
+  else {
+    const tokenOrder = readReceiptToken(Astro.url.searchParams.get('token'));
+    allowed = !!tokenOrder && tokenOrder === found.order.id && receiptIsAvailable(found.order) && found.doc.status === 'final';
+  }
+}
+if (!found || !allowed) return new Response('Not found', { status: 404, headers: { 'Cache-Control': 'no-store, private' } });
+
+const { order, doc, docs } = found;
+const issuerPdf = issuerPdfRedirect(doc, Astro.url.searchParams.get('token'));
+if (issuerPdf) return new Response(null, { status: 302, headers: { Location: issuerPdf, 'Cache-Control': 'no-store, private' } });
+const settings = settingsMap((await LocalDB.getSettings()) as { key: string; value: unknown }[]);
+const locale = documentLocale(order, settings);
+const s = publicStrings(locale).invoice;
+const template = resolveTemplate(settings);
+const thermal = Astro.url.searchParams.get('format') === 'thermal';
+const money = (c: number) => formatMoney(c, { currency: doc.currency || order.currency, locale });
+const { heading, disclaimer } = invoiceHeading(doc, s);
+const number = documentNumberOf(doc);
+const invoice = doc.kind === 'credit_memo' ? invoicesOf(docs).find((i) => i.id === doc.invoice_record_id) : doc;
+const seller: InvoiceParty | undefined = invoice?.seller;
+const buyer: InvoiceParty | undefined = invoice?.buyer;
+const partyLines = (p?: InvoiceParty) => [p?.name, p?.company, p?.address, p?.tax_id ? `${s.taxId}: ${p.tax_id}` : ''].filter(Boolean) as string[];
+const pct = (bp: number) => `${Number.isInteger(bp / 100) ? bp / 100 : (bp / 100).toFixed(2)}%`;
+const date = doc.document_date ?? documentDay(doc.finalised_at ?? doc.created_at, resolveShopTimeZone(settings));
+const shop = settingStr(settings['trader_legal_name']) || settingStr(settings['site_title']);
+---
+<!doctype html>
+<html lang={locale}>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>{heading}{number ? ` ${number}` : ''} — {shop}</title>
+  <style is:global>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #f3f4f6; color: #111827; font: 14px/1.45 system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', sans-serif; }
+    .sheet { background: #fff; max-width: 210mm; margin: 24px auto; padding: 18mm 16mm; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+    .bar { max-width: 210mm; margin: 16px auto 0; display: flex; gap: 12px; justify-content: flex-end; padding: 0 16px; }
+    .bar button, .bar a { font: inherit; font-size: 13px; padding: 6px 12px; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; color: #111827; text-decoration: none; cursor: pointer; }
+    header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+    h1 { font-size: 26px; margin: 0 0 4px; }
+    .logo { max-width: 160px; max-height: 56px; }
+    .muted { color: #6b7280; }
+    .alert { color: #991b1b; }
+    .parties { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 18px 0; }
+    .label { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: #6b7280; }
+    table { width: 100%; border-collapse: collapse; margin: 8px 0 12px; }
+    th, td { padding: 6px 4px; border-bottom: 1px solid #e5e7eb; text-align: left; vertical-align: top; }
+    th { font-size: 11px; color: #6b7280; font-weight: 600; }
+    .num { text-align: right; white-space: nowrap; }
+    .totals td { border: 0; padding: 2px 4px; }
+    .totals .grand td { font-size: 17px; font-weight: 700; padding-top: 6px; }
+    .terms { margin-top: 16px; white-space: pre-line; }
+    footer { margin-top: 24px; font-size: 11px; color: #6b7280; white-space: pre-line; border-top: 1px solid #e5e7eb; padding-top: 8px; }
+    @media print {
+      body { background: #fff; }
+      .bar { display: none; }
+      .sheet { box-shadow: none; margin: 0; max-width: none; padding: 0; }
+      @page { size: A4; margin: 16mm; }
+    }
+    /* 80 mm thermal roll: one narrow column, no VAT columns in the lines. */
+    body.thermal { font-size: 12px; }
+    body.thermal .sheet { max-width: 80mm; padding: 4mm 3mm; }
+    body.thermal header, body.thermal .parties { display: block; }
+    body.thermal .logo { max-width: 60mm; display: block; margin: 0 auto 6px; }
+    body.thermal h1 { font-size: 16px; text-align: center; }
+    body.thermal .parties > div { margin-bottom: 8px; }
+    body.thermal .wide { display: none; }
+    body.thermal th, body.thermal td { padding: 3px 0; }
+    body.thermal .bar { max-width: 80mm; }
+    /* A NAMED page, so the 80 mm size applies only to the thermal view. */
+    @page roll { size: 80mm auto; margin: 3mm 4mm; }
+    @media print {
+      body.thermal { page: roll; width: 72mm; }
+      body.thermal .sheet { max-width: none; padding: 0; }
+    }
+  </style>
+</head>
+<body class={thermal ? 'thermal' : ''}>
+  <div class="bar">
+    <button type="button" data-print-invoice>{publicStrings(locale).print}</button>
+  </div>
+  <main class="sheet" data-record={doc.id} data-format={thermal ? 'thermal' : 'a4'}>
+    <header>
+      <div>
+        <h1>{heading}</h1>
+        {doc.status === 'draft' && <p class="alert">{s.draft}</p>}
+        {doc.status === 'cancelled' && <p class="alert">{s.cancelled}</p>}
+        {disclaimer && <p class="alert" data-disclaimer>{disclaimer}</p>}
+        {number && <p data-number><strong>{doc.kind === 'credit_memo' ? s.creditNoteNo : s.invoiceNo}: {number}</strong></p>}
+        {doc.internal_reference && <p class="muted">{s.internalReference}: {doc.internal_reference}</p>}
+        <p class="muted">{s.date}: {date}{number && doc.kind === 'invoice' && doc.due_at ? ` · ${s.dueDate}: ${doc.due_at}` : ''}</p>
+        <p class="muted">{s.orderNo}: {order.number}</p>
+        {doc.kind === 'credit_memo' && <p class="muted">{fill(s.credits, { id: (invoice && documentNumberOf(invoice)) || doc.invoice_record_id })}</p>}
+        {doc.kind === 'invoice' && doc.paid_at && number && <p><strong>{s.paid}</strong> {doc.paid_at.slice(0, 10)}</p>}
+      </div>
+      {template.logo && <img class="logo" src={template.logo} alt={shop} />}
+    </header>
+
+    <section class="parties">
+      <div><div class="label">{s.seller}</div>{partyLines(seller).map((l) => <div>{l}</div>)}</div>
+      <div><div class="label">{s.buyer}</div>{partyLines(buyer).map((l) => <div>{l}</div>)}</div>
+    </section>
+
+    <table>
+      <thead>
+        <tr>
+          <th>{s.item}</th>
+          <th class="num">{s.qty}</th>
+          <th class="num wide">{s.vatRate}</th>
+          <th class="num wide">{s.net}</th>
+          <th class="num">{s.amount}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {doc.lines.map((l) => (
+          <tr>
+            <td>{l.description}</td>
+            <td class="num">{l.qty ?? ''}</td>
+            <td class="num wide">{doc.vat.length ? pct(l.tax_rate_bp) : ''}</td>
+            <td class="num wide">{money(l.net_cents)}</td>
+            <td class="num">{money(l.total_cents)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+
+    {doc.vat.length > 0 && (
+      <table>
+        <thead><tr><th>{s.vatRate}</th><th class="num">{s.base}</th><th class="num">{s.vat}</th></tr></thead>
+        <tbody>{doc.vat.map((v) => <tr><td>{pct(v.rate_bp)}</td><td class="num">{money(v.base_cents)}</td><td class="num">{money(v.tax_cents)}</td></tr>)}</tbody>
+      </table>
+    )}
+
+    <table class="totals">
+      <tbody>
+        <tr><td class="muted">{s.netTotal}</td><td class="num">{money(doc.net_cents)}</td></tr>
+        <tr><td class="muted">{s.vat}</td><td class="num">{money(doc.tax_cents)}</td></tr>
+        <tr class="grand"><td>{s.total}</td><td class="num" data-total>{money(doc.total_cents)}</td></tr>
+      </tbody>
+    </table>
+
+    {number && doc.kind === 'invoice' && template.paymentTerms && (
+      <div class="terms"><div class="label">{s.paymentTerms}</div>{template.paymentTerms}</div>
+    )}
+    {template.footer && <footer>{template.footer}</footer>}
+  </main>
+  <script>
+    document.addEventListener('click', (event) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('[data-print-invoice]')) window.print();
+    });
+  </script>
+</body>
+</html>

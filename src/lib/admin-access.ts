@@ -63,6 +63,9 @@ export const ADMIN_NAV: readonly AdminNavItem[] = [
   // Read-only for a manager; the API refuses the writes (order status, refunds,
   // customer records) regardless of the page being reachable.
   { href: '/admin/orders', prefix: '/admin/orders', label: 'Orders', roles: ['admin', 'manager'] },
+  // The invoices list reads the same records as the orders screen: the same
+  // roles, and the same rule — a manager reads, the API refuses the writes.
+  { href: '/admin/invoices', prefix: '/admin/invoices', label: 'Invoices', roles: ['admin', 'manager'] },
   { href: '/admin/customers', prefix: '/admin/customers', label: 'Customers', roles: ['admin', 'manager'] },
   // Admin only: the same rule POST/PUT/DELETE /api/coupons enforce. A coupon
   // decides what a customer is charged, and the list of live codes is exactly

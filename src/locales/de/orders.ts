@@ -163,8 +163,6 @@ export const orders = {
   'admin.orders.downloadsReset': 'Zähler zurücksetzen',
   'admin.orders.downloadsGrant': 'Downloads freigeben',
   'admin.orders.downloadsNone': 'Noch keine Downloads freigegeben. Sie werden freigegeben, sobald die Bestellung in Bearbeitung oder abgeschlossen ist.',
-  'admin.orders.downloadsLogEmpty': 'Noch nicht heruntergeladen.',
-  'admin.orders.downloadsLogTitle': 'Download-Protokoll',
   'admin.orders.downloadsRevokeConfirm': 'Den Zugriff des Kunden auf diese Dateien entziehen?',
   'admin.orders.downloadsResetConfirm': 'Den Download-Zähler auf 0 zurücksetzen?',
   'admin.orders.downloadsFailed': 'Die Downloads konnten nicht aktualisiert werden.',

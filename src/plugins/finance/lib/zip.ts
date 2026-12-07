@@ -41,10 +41,15 @@ export function buildZip(entries: readonly ZipEntry[]): Uint8Array {
   let offset = 0;
   const seen = new Set<string>();
   for (const e of entries) {
-    let name = e.name.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\.\.\//g, '');
-    // Duplicate names would make one file unreachable; suffix them.
+    // Cleaned segment by segment: a name built from imported data (a Lexware
+    // invoice number) must never climb out of the archive. Removing "../" as
+    // a substring is not enough — "....//" collapses into "../" afterwards.
+    const clean = cleanEntryName(e.name);
+    let name = clean;
+    // Duplicate names would make one file unreachable; suffix them — from the
+    // CLEANED name, never from the raw one.
     let i = 2;
-    while (seen.has(name)) name = e.name.replace(/(\.[^.]+)?$/, `-${i++}$1`);
+    while (seen.has(name)) name = clean.replace(/(\.[^./]+)?$/, `-${i++}$1`);
     seen.add(name);
     const nameBuf = Buffer.from(name, 'utf8');
     const raw = Buffer.from(e.data);
@@ -90,4 +95,19 @@ export function buildZip(entries: readonly ZipEntry[]): Uint8Array {
   end.writeUInt32LE(centralSize, 12);
   end.writeUInt32LE(offset, 16);
   return new Uint8Array(Buffer.concat([...locals, ...centrals, end]));
+}
+
+/**
+ * A ZIP entry name that stays inside the archive: forward slashes only, no
+ * empty, "." or ".." segment, no leading slash, no control characters.
+ */
+export function cleanEntryName(raw: string): string {
+  const segs = String(raw ?? '')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((s) => s.trim())
+    .filter((s) => s && s !== '.' && s !== '..' && !/^\.+$/.test(s));
+  return segs.join('/') || 'file';
 }

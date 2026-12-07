@@ -60,10 +60,12 @@ test('invoice records: a final record on the order screen, with its PDF', async 
     const box = page.locator(`.invoice-records[data-order="${order.id}"]`);
     await expect(box).toBeVisible();
     const row = box.locator(`.invoice-record[data-record="${record.id}"]`);
-    await expect(row).toContainText('Invoice record');
-    await expect(row).toContainText('Final');
-    // No issuer on a fresh install: the screen says these are not tax documents.
-    await expect(box).toContainText('not tax documents');
+    await expect(row).toContainText('Invoice');
+    // An order placed by hand is unpaid: the invoice reads Issued, with its core number.
+    await expect(row).toHaveAttribute('data-status', 'issued');
+    await expect(row).toHaveAttribute('data-number', /^INV-\d{4}-\d{5}$/);
+    // No issuer on a fresh install: the shop numbers its own invoices.
+    await expect(box).toContainText("take the shop's own number");
     const link = row.locator('a.invoice-pdf');
     await expect(link).toHaveAttribute('href', `/api/invoice-records/${encodeURIComponent(record.id)}/pdf`);
     await box.scrollIntoViewIfNeeded();
@@ -109,8 +111,8 @@ test('invoice records: Settings → Invoices', async ({ page }) => {
   await page.goto('/admin/settings#set-invoices');
   const section = page.locator('#set-invoices');
   await expect(section).toBeVisible();
-  await expect(section.getByLabel('Create the record when')).toHaveValue('paid');
-  await expect(section).toContainText('never as an invoice number');
+  await expect(section.getByLabel('Create the invoice when')).toHaveValue('paid');
+  await expect(section).toContainText('gapless and never reused');
   await section.scrollIntoViewIfNeeded();
   if (process.env.SHOT_DIR) await section.screenshot({ path: `${process.env.SHOT_DIR}/invoice-settings.png` });
 });

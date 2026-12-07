@@ -40,7 +40,7 @@ const same = (a, b) => j(a) === j(b);
 function installHook(LocalDB) {
   let pending = null;
   let fired = 0;
-  for (const name of ['compareAndSetOrderInvoiceRecords', 'updateOrder']) {
+  for (const name of ['compareAndSetOrderInvoiceRecords', 'compareAndSetOrderInvoiceRecordsNumbered', 'updateOrder']) {
     const original = LocalDB[name];
     if (typeof original !== 'function') continue;
     LocalDB[name] = async function hooked(...args) {
@@ -64,7 +64,8 @@ function installHook(LocalDB) {
 }
 /** The write that decides a record change — the CAS under the fix, a blind updateOrder without it. */
 const recordWrite = (id) => (name, args) => args[0] === id
-  && (name === 'compareAndSetOrderInvoiceRecords' || (name === 'updateOrder' && !!args[1] && 'invoice_records' in args[1]));
+  && (name === 'compareAndSetOrderInvoiceRecords' || name === 'compareAndSetOrderInvoiceRecordsNumbered'
+    || (name === 'updateOrder' && !!args[1] && 'invoice_records' in args[1]));
 
 async function child(M) {
   const { LocalDB, inv, rules } = M;
@@ -395,19 +396,28 @@ async function child(M) {
     issuer.mode = 'off';
   }
 
-  /* ---- S6: no issuer, an internal reference: sequential, labelled, only once ---- */
+  /* ---- S6: no issuer → core numbers: sequential, this year's, from core; off → none ---- */
   {
-    await set('invoice_internal_reference_format', 'REF-{year}-{n}');
+    await set('invoice_number_pattern', 'REF-{YYYY}-{SEQ}');
     const a = await place();
     await pay(a);
     const b = await place();
     await pay(b);
     const ra = (await docsOf(a.id)).find((d) => d.kind === 'invoice');
     const rb = (await docsOf(b.id)).find((d) => d.kind === 'invoice');
-    const na = Number(/-(\d+)$/.exec(ra?.internal_reference ?? '')?.[1]);
-    const nb = Number(/-(\d+)$/.exec(rb?.internal_reference ?? '')?.[1]);
-    out.s6 = { a: ra?.internal_reference, b: rb?.internal_reference, next: nb === na + 1, issuer: ra?.issuer ?? null, year: String(ra?.internal_reference).includes(String(new Date().getFullYear())) };
-    await set('invoice_internal_reference_format', '');
+    const na = Number(/-(\d+)$/.exec(ra?.number ?? '')?.[1]);
+    const nb = Number(/-(\d+)$/.exec(rb?.number ?? '')?.[1]);
+    await set('invoice_numbering', 'off');
+    const c = await place();
+    await pay(c);
+    const rc = (await docsOf(c.id)).find((d) => d.kind === 'invoice');
+    out.s6 = {
+      a: ra?.number, b: rb?.number, next: nb === na + 1, issuer: ra?.issuer ?? null, source: ra?.number_source,
+      year: String(ra?.number).includes(String(new Date().getUTCFullYear())), legacy: ra?.internal_reference ?? null,
+      off: rc?.number ?? null, offStatus: rc?.status,
+    };
+    await set('invoice_numbering', '');
+    await set('invoice_number_pattern', '');
   }
 
   /* ---- S7: the triggers — completed (bank transfer), manual, shipped ---- */
@@ -442,6 +452,9 @@ async function child(M) {
     await refund(o.id, 300, 'admin-a', 'http://localhost');
     const first = (await docsOf(o.id)).find((d) => d.kind === 'invoice');
     const cancelFinal = await inv.cancelInvoiceRecord(o.id, first.id);
+    const afterCancel = await docsOf(o.id);
+    const cancelled = afterCancel.find((d) => d.id === first.id);
+    const storno = afterCancel.find((d) => d.kind === 'credit_memo' && !d.refund_id);
     const credit = await inv.creditInvoiceInFull(o.id, first.id);
     const creditAgain = await inv.creditInvoiceInFull(o.id, first.id);
     const fresh = await inv.createInvoiceRecord(o.id, { finalise: true });
@@ -451,6 +464,8 @@ async function child(M) {
     const net = invoices.reduce((s, d) => s + d.total_cents, 0) - memos.reduce((s, d) => s + d.total_cents, 0);
     out.s8 = {
       cancelFinal: cancelFinal.ok ? 'ok' : cancelFinal.code,
+      keptNumber: !!first.number && cancelled?.number === first.number && cancelled?.status === 'final',
+      lifecycle: rules.invoiceLifecycle(cancelled, afterCancel), stornoNumber: storno?.number ?? null,
       credit: credit.ok && !credit.value.refund_id, creditAgainSame: creditAgain.ok && !creditAgain.changed,
       fresh: fresh.ok && fresh.value.created, invoices: invoices.length,
       memosForRefund: memos.filter((m) => m.refund_id).map((m) => m.invoice_record_id === first.id ? 'old' : 'new').sort(),
@@ -519,7 +534,7 @@ async function child(M) {
       staffDraft: [staffDraft.status, staffDraft.type, staffDraft.bytes ? Buffer.from(staffDraft.bytes.slice(0, 5)).toString('latin1') : null],
       buyerDraft: buyerDraft.status,
       fin: [fin.status, fin.json?.data?.record?.status], finAgain: finAgain.status,
-      cancelFinal: [cancelFinal.status, cancelFinal.json?.error?.reason],
+      cancelFinal: [cancelFinal.status, cancelFinal.json?.data?.record?.invoice_status, cancelFinal.json?.data?.record?.document_number === fin.json?.data?.record?.document_number],
       missing: missing.status, missingOrder: missingOrder.status,
       buyer: [buyer.status, buyer.type], wrongToken: wrongToken.status, noToken: noToken.status, junkId: junkId.status,
       disposition: staffDraft.disposition,
@@ -582,12 +597,12 @@ const SC = await loadTs('src/lib/api-key-scopes.ts', 'invscope');
 {
   check('P0: an API key needs the ORDERS scope for a record PDF', SC.requiredScopeFor('GET', '/api/invoice-records/o.inv-1/pdf') === 'orders:read'
     && SC.requiredScopeFor('POST', '/api/orders/o/invoice-records') === 'orders:write');
-  check('P1: defaults — paid, no reference, no issuer', same(R.resolveInvoiceSettings({}), { recordOn: 'paid', referenceFormat: null, issuerId: null }));
-  check('P1: junk reads as the default', same(R.resolveInvoiceSettings({ invoice_record_on: 'sometimes', invoice_internal_reference_format: 'no-n', invoice_issuer: 'Bad Id!' }),
-    { recordOn: 'paid', referenceFormat: null, issuerId: null }));
+  check('P1: defaults — paid, no issuer', same(R.resolveInvoiceSettings({}), { recordOn: 'paid', issuerId: null }));
+  check('P1: junk reads as the default', same(R.resolveInvoiceSettings({ invoice_record_on: 'sometimes', invoice_issuer: 'Bad Id!' }),
+    { recordOn: 'paid', issuerId: null }));
   check('P1: the real keys are read (keys come from the module that owns them)', same(R.resolveInvoiceSettings({
-    [R.INVOICE_SETTING_KEYS.recordOn]: 'shipped', [R.INVOICE_SETTING_KEYS.referenceFormat]: ' R-{n} ', [R.INVOICE_SETTING_KEYS.issuer]: 'mydata-x',
-  }), { recordOn: 'shipped', referenceFormat: 'R-{n}', issuerId: 'mydata-x' }));
+    [R.INVOICE_SETTING_KEYS.recordOn]: 'shipped', [R.INVOICE_SETTING_KEYS.issuer]: 'mydata-x',
+  }), { recordOn: 'shipped', issuerId: 'mydata-x' }));
   const v = (k, x) => SV.validateSetting(k, x);
   check('P2: settings-validate refuses a bad trigger, format and issuer', !!v('invoice_record_on', 'often') && !!v('invoice_internal_reference_format', 'REF') && !!v('invoice_internal_reference_format', '<b>{n}') && !!v('invoice_issuer', 'Has Space'));
   check('P2: ...accepts good ones and empty', v('invoice_record_on', 'manual') === null && v('invoice_internal_reference_format', 'INT/{year}/{n}') === null && v('invoice_internal_reference_format', '') === null && v('invoice_issuer', '') === null);
@@ -715,7 +730,7 @@ const SC = await loadTs('src/lib/api-key-scopes.ts', 'invscope');
 
   const issued = await render({ ...base, issuer: { id: 'mydata-x', status: 'issued', number: 'A-77', identifiers: { mark: '400001' }, attempted_at: 'x', issued_at: 'x' } }, 'en', { issuerLabel: 'Provider X' });
   check('D3: issued by an issuer → "Invoice", its number, its identifiers, no disclaimer',
-    issued.text.split('\n')[0] === en.invoiceHeading && issued.flat.includes(`${en.documentNo}: A-77`) && issued.flat.includes('mark: 400001')
+    issued.text.split('\n')[0] === en.invoiceHeading && issued.flat.includes(`${en.invoiceNo}: A-77`) && issued.flat.includes('mark: 400001')
     && issued.flat.includes('Provider X') && !issued.flat.includes('not a tax document'));
 
   const failedIssue = await render({ ...base, issuer: { id: 'x', status: 'failed', error: 'bad', number: 'NOPE', attempted_at: 'x' } });
@@ -831,15 +846,18 @@ for (const driver of DRIVERS) {
   t(`S5: a retry issues it; a retry once issued sends nothing (${j([r.s5.retried, r.s5.state, r.s5.number, r.s5.againCalled, r.s5.callsAfter])})`,
     r.s5.retried && r.s5.state === 'issued' && r.s5.number === 'TST-2' && r.s5.againCalled === false && r.s5.callsAfter === 0);
 
-  t(`S6: with no issuer, the internal reference is sequential and takes this year (${j(r.s6)})`,
-    /^REF-\d{4}-\d+$/.test(r.s6.a ?? '') && r.s6.next && r.s6.issuer === null && r.s6.year);
+  t(`S6: with no issuer, core numbers the invoice: the pattern, this year, the next number, number_source core (${j(r.s6)})`,
+    /^REF-\d{4}-\d+$/.test(r.s6.a ?? '') && r.s6.next && r.s6.issuer === null && r.s6.year && r.s6.source === 'core' && r.s6.legacy === null);
+  t(`S6: with core numbering OFF, a final record gets no number (${j([r.s6.off, r.s6.offStatus])})`, r.s6.off === null && r.s6.offStatus === 'final');
 
   t(`S7: a bank-transfer order gets its record when completed (${r.s7.beforeDone}→${r.s7.afterDone})`, r.s7.beforeDone === 0 && r.s7.afterDone === 1);
   t(`S7: "manual" makes none on payment (${r.s7.manual}); "shipped" waits for shipping (${r.s7.paidOnly}, ${r.s7.shippedTrigger})`,
     r.s7.manual === 0 && r.s7.paidOnly === 0 && r.s7.shippedTrigger === 'shipped');
 
-  t(`S8: a final record cannot be cancelled (${r.s8.cancelFinal}); credit in full, then a corrected record (${j(r.s8)})`,
-    r.s8.cancelFinal === 'conflict' && r.s8.credit && r.s8.creditAgainSame && r.s8.fresh && r.s8.invoices === 2);
+  t(`S8: cancelling a FINAL invoice is a storno credit memo; the invoice keeps its number and reads cancelled (${j([r.s8.cancelFinal, r.s8.keptNumber, r.s8.lifecycle, r.s8.stornoNumber])})`,
+    r.s8.cancelFinal === 'ok' && r.s8.keptNumber && r.s8.lifecycle === 'cancelled' && /^CM-/.test(r.s8.stornoNumber ?? ''));
+  t(`S8: crediting it again is the same storno; then a corrected record (${j(r.s8)})`,
+    r.s8.credit && r.s8.creditAgainSame && r.s8.fresh && r.s8.invoices === 2);
   t(`S8: the earlier refund is credited against BOTH records, so the books net to what was kept (${r.s8.netOfBooks}/${r.s8.charged})`,
     same(r.s8.memosForRefund, ['new', 'old']) && r.s8.netOfBooks === r.s8.charged);
 
@@ -850,15 +868,15 @@ for (const driver of DRIVERS) {
     r.r.bad.every((s) => s === 422) && r.r.badReason === 'invoice_records.invalid');
   t(`R2: create → 201 draft; again → 200, still one (${j([r.r.created, r.r.createdAgain])})`,
     same(r.r.created, [201, 'draft', 'draft']) && same(r.r.createdAgain, [200, 1]));
-  t(`R2: finalise → final; again → 200; cancelling a final record → 409 (${j([r.r.fin, r.r.finAgain, r.r.cancelFinal])})`,
-    same(r.r.fin, [200, 'final']) && r.r.finAgain === 200 && same(r.r.cancelFinal, [409, 'invoice_records.conflict']));
+  t(`R2: finalise → final; again → 200; cancelling a final record → 200, cancelled, same number (${j([r.r.fin, r.r.finAgain, r.r.cancelFinal])})`,
+    same(r.r.fin, [200, 'final']) && r.r.finAgain === 200 && same(r.r.cancelFinal, [200, 'cancelled', true]));
   t(`R2: unknown record / order → 404 (${r.r.missing}/${r.r.missingOrder})`, r.r.missing === 404 && r.r.missingOrder === 404);
   t(`R3: staff open even a draft's PDF (${j(r.r.staffDraft)}); the buyer's token does not open a draft (${r.r.buyerDraft})`,
     r.r.staffDraft[0] === 200 && r.r.staffDraft[1] === 'application/pdf' && r.r.staffDraft[2] === '%PDF-' && r.r.buyerDraft === 404);
   t(`R3: the buyer's token opens the FINAL record (${j(r.r.buyer)}); another order's token, none, a junk id → 404 (${j([r.r.wrongToken, r.r.noToken, r.r.junkId])})`,
     r.r.buyer[0] === 200 && r.r.buyer[1] === 'application/pdf' && r.r.wrongToken === 404 && r.r.noToken === 404 && r.r.junkId === 404);
   t(`R3: a safe filename (${r.r.disposition})`, /^inline; filename="invoice-record-[A-Za-z0-9_-]+-inv-1\.pdf"$/.test(r.r.disposition ?? ''));
-  t(`R4: PUT /api/orders/{id} cannot write records (${r.r.put}, still ${r.r.afterPut})`, r.r.put === 200 && r.r.afterPut === 1);
+  t(`R4: PUT /api/orders/{id} cannot write records (${r.r.put}, still ${r.r.afterPut}: the invoice and its storno)`, r.r.put === 200 && r.r.afterPut === 2);
 
   t(`G2: a record decided just before an erasure does not land on the erased order (${j(r.g2)})`,
     r.g2.erased && r.g2.records === 0 && r.g2.leaks === false && r.g2.result === 'conflict');

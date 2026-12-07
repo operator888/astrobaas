@@ -95,11 +95,12 @@ export const POST: APIRoute = async ({ params, request, locals }) => {
       notified = true;
       void (async () => {
         try {
-          const [{ sendEmail }, { renderEmailTemplate, emailTemplateKey }, { receiptUrl }] =
+          const [{ sendEmail }, { storedTemplateValue }, { receiptUrl }, { resolveEmailLocale }] =
             await Promise.all([
               import('../../../../lib/email'),
               import('../../../../lib/email-templates'),
               import('../../../../lib/commerce/receipt'),
+              import('../../../../lib/email-locale'),
             ]);
           const rows = await LocalDB.getSettings();
           const settings: Record<string, unknown> = {};
@@ -112,16 +113,15 @@ export const POST: APIRoute = async ({ params, request, locals }) => {
             ? settings.public_site_url.trim()
             : origin;
 
-          const rendered = renderEmailTemplate('order_shipped', {
-            site_title: siteTitle ?? 'Your order',
-            order_number: String(order.number ?? id),
-            carrier: carrier || '—',
-            tracking_number: number || '—',
-          }, settings[emailTemplateKey('order_shipped')]);
-
+          // The email language decides the wording and which stored template
+          // (per language) is used; the builder renders it and falls back to
+          // the built-in wording if the stored one is unusable.
+          const locale = resolveEmailLocale(settings);
           const msg = buildShippedNotice({ ...order, ...patch }, {
             siteTitle,
-            subject: rendered?.subject,
+            siteUrl: origin,
+            locale,
+            template: storedTemplateValue('order_shipped', locale, settings),
             // The CMS's own address first — the receipt page is served here —
             // then Site URL, which on a headless shop is the storefront. Same
             // rule as the order confirmation.

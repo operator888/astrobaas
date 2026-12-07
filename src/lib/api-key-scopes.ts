@@ -124,6 +124,8 @@ export function requiredScopeFor(method: string, pathname: string): string | nul
   // An invoice record is part of an order (its PDF names the buyer), so it is
   // governed by the `orders` scope — a `posts:read` key must not open one.
   if (pathname.startsWith('/api/invoice-records/')) return `orders:${action}`;
+  // The invoices list, its CSV and one invoice's status: the same records.
+  if (pathname === '/api/admin/invoices' || pathname.startsWith('/api/admin/invoices/')) return `orders:${action}`;
   // Opt-in public counters: a read, or nothing. A write under /api/stats has
   // no scope that could grant it, so a scoped key is denied (null → deny).
   if (pathname === '/api/stats' || pathname.startsWith('/api/stats/')) {

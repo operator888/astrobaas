@@ -29,6 +29,9 @@ import {
 } from './commerce/checkout-terms';
 import { NAVIGATION_SETTING, validateNavigation, normaliseNavigation } from './navigation';
 import { PUBLIC_ORDER_STATS_KEY, SHOP_TIMEZONE_KEY, isValidTimeZone } from './commerce/order-stats';
+import { PASSWORD_POLICY_SETTING } from './password-policy';
+import { EMAIL_LOCALE_SETTING, isEmailLocale, emailLocaleChoices } from './email-locale';
+import { getEmailTemplate, templateProblem } from './email-templates';
 
 export interface SettingProblem {
   key: string;
@@ -140,6 +143,17 @@ export function validateSetting(
    */
   groups: readonly SettingGroup[] = [],
 ): string | null {
+  // Checked BEFORE the declared groups: an operator-declared group naming this
+  // key must not become a second, unvalidated door.
+  //
+  // The password policy has ONE writer, its own route, which validates every
+  // field and records who changed what in the audit log. Through this generic
+  // bucket it would be stored unchecked and unaudited (the reader would clamp
+  // it, but an operator would be told "saved" about values it then ignores).
+  if (key === PASSWORD_POLICY_SETTING) {
+    return 'is changed through PATCH /api/settings/password-policy (Users → Password policy), which validates and audits it';
+  }
+
   const declared = settingRuleFor(groups, key);
   if (declared) {
     // Unset and empty mean "not filled in", exactly as they do for a built-in
@@ -214,6 +228,34 @@ export function validateSetting(
   if (key === SHOP_TIMEZONE_KEY) {
     if (value === null || value === undefined || value === '') return null;
     return isValidTimeZone(value) ? null : 'must be a timezone name such as Europe/Athens or UTC';
+  }
+  // The email language. Staff-only (not `public_`, not in PUBLIC_SETTING_KEYS),
+  // and a language with no wording and no configured site locale is refused
+  // rather than stored to be silently read as unset.
+  if (key === EMAIL_LOCALE_SETTING) {
+    if (value === null || value === undefined || value === '') return null;
+    return isEmailLocale(value)
+      ? null
+      : `must be one of: ${emailLocaleChoices().join(', ')}`;
+  }
+  // An email template written through the raw settings route is held to the
+  // SAME rules as one saved in the editor (required placeholders, no line
+  // break in the subject, no block in the subject). The renderer would refuse
+  // it anyway and send the built-in wording; refusing it here tells the
+  // operator instead of leaving them to find out from the log.
+  {
+    const m = /^email_template_([a-z0-9_]+?)(?:\.(.+))?$/.exec(key);
+    if (m) {
+      if (value === null || value === undefined || value === '') return null;
+      const def = getEmailTemplate(m[1]);
+      if (!def) return 'is not an email template this site has';
+      if (m[2] !== undefined && !isEmailLocale(m[2])) return `names a language this site cannot send email in (${emailLocaleChoices().join(', ')})`;
+      const edit = typeof value === 'object' && value && !Array.isArray(value)
+        ? { subject: String((value as Record<string, unknown>).subject ?? ''), body: String((value as Record<string, unknown>).body ?? '') }
+        : null;
+      if (!edit) return 'must be an object with a subject and a body';
+      return templateProblem(def, edit);
+    }
   }
   if (BOOLEAN_KEYS.has(key)) {
     if (value === null || value === undefined || value === '') return null;

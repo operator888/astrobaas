@@ -1,33 +1,50 @@
 ---
 /**
- * One order's invoice and credit-memo RECORDS, on the orders screen.
+ * One order's INVOICES and CREDIT MEMOS, on the orders screen.
  *
- * Each record shows its state — draft, final, issued (with the issuer's
- * number), issued elsewhere, or a failed issue with the issuer's own message —
- * and a PDF link. The controls are the only verbs a record has: create,
- * finalise or cancel a draft, credit a final one in full (a correction), mark
- * it issued elsewhere, send it to the issuer again. There is no edit: a final
- * record is immutable.
+ * Each record shows its document number (core's or its issuer's), its
+ * lifecycle (draft / issued / paid / cancelled / failed), its issuer state
+ * — issuing, issued elsewhere, or a failed issue with the issuer's own
+ * message — and links to its PDF and print views. The controls are the only
+ * verbs a record has: create (all of what is left, or a PARTIAL invoice of
+ * some lines), finalise or cancel a draft, cancel a final invoice (a storno
+ * credit memo; it keeps its number), mark paid, email it to the buyer,
+ * archive again after a failure, mark it issued elsewhere, send it to the
+ * issuer again. There is no edit: a final record is immutable.
  *
- * Its own component so the orders screen gains one line, not a block: other
- * work on that screen (the order timeline) can land before or after this.
+ * A refund the memos do not fully cover yet is shown as such, with the
+ * button that makes its memo — a failure there is visible, never retried
+ * behind anybody's back.
  */
 import type { Order } from '../../core/models';
 import {
-  documentState, invoiceDocumentsOf, activeInvoice, canCreateInvoice, MAX_AUTO_ISSUE_ATTEMPTS, ISSUE_STALE_MS,
+  documentNumberOf, documentState, invoiceDocumentsOf, invoiceLifecycle, invoicesOf, canCreateInvoice,
+  remainingToInvoice, supersededInvoiceIds, MAX_AUTO_ISSUE_ATTEMPTS, ISSUE_STALE_MS,
 } from '../../lib/commerce/invoice-records-rules';
 
 interface Props {
   order: Order;
   canWrite: boolean;
   money: (cents: number, currency?: string) => string;
-  context: { issuer: string | null; problem: string | null };
+  context: { issuer: string | null; problem: string | null; numbering?: 'core' | 'off' };
 }
 
 const { order, canWrite, money, context } = Astro.props;
 const t = Astro.locals.t;
 const docs = invoiceDocumentsOf(order);
-const canCreate = canWrite && canCreateInvoice(docs) && !order.erased_at;
+const canCreate = canWrite && canCreateInvoice(docs, order) && !order.erased_at;
+const remaining = remainingToInvoice(order, docs);
+const gone = supersededInvoiceIds(docs);
+
+// Refunds the memos do not cover yet, while a final invoice could take them.
+const finals = invoicesOf(docs).filter((d) => d.status === 'final' && !gone.has(d.id));
+const uncovered = finals.length === 0 ? [] : (order.refunds ?? []).filter((r) => {
+  const covered = docs.filter((d) => d.kind === 'credit_memo' && d.refund_id === r.id && !gone.has(d.invoice_record_id))
+    .reduce((s, d) => s + d.total_cents, 0);
+  const room = finals.reduce((s, inv) => s + inv.total_cents, 0)
+    - docs.filter((d) => d.kind === 'credit_memo' && finals.some((f) => f.id === d.invoice_record_id)).reduce((s, d) => s + d.total_cents, 0);
+  return covered < r.amount_cents && room > 0;
+});
 
 const stateLabel: Record<string, string> = {
   draft: t('admin.invoices.stateDraft'),
@@ -38,14 +55,25 @@ const stateLabel: Record<string, string> = {
   issue_failed: t('admin.invoices.stateIssueFailed'),
   issued_elsewhere: t('admin.invoices.stateIssuedElsewhere'),
 };
-const stateClass: Record<string, string> = {
+const lifeLabel: Record<string, string> = {
+  draft: t('admin.invoices.statusDraft'),
+  issued: t('admin.invoices.statusIssued'),
+  paid: t('admin.invoices.statusPaid'),
+  cancelled: t('admin.invoices.statusCancelled'),
+  failed: t('admin.invoices.statusFailed'),
+};
+const lifeClass: Record<string, string> = {
   draft: 'bg-gray-100 text-gray-700',
-  final: 'bg-blue-100 text-blue-800',
+  issued: 'bg-blue-100 text-blue-800',
+  paid: 'bg-green-100 text-green-800',
   cancelled: 'bg-gray-200 text-gray-500',
-  issuing: 'bg-amber-100 text-amber-800',
-  issued: 'bg-green-100 text-green-800',
-  issue_failed: 'bg-red-100 text-red-800',
-  issued_elsewhere: 'bg-teal-100 text-teal-800',
+  failed: 'bg-red-100 text-red-800',
+};
+const issuerClass: Record<string, string> = {
+  issuing: 'text-amber-700',
+  issued: 'text-green-700',
+  issue_failed: 'text-red-700',
+  issued_elsewhere: 'text-teal-700',
 };
 ---
 <div class="invoice-records mt-3 border-t border-gray-100 pt-2" data-order={order.id}>
@@ -60,26 +88,57 @@ const stateClass: Record<string, string> = {
       </>
     )}
   </div>
+
+  {canCreate && remaining.lines.length > 0 && (
+    <details class="invoice-partial mt-1 text-xs">
+      <summary class="cursor-pointer text-blue-700">{t('admin.invoices.partial')}</summary>
+      <div class="mt-1 space-y-1">
+        {remaining.lines.map((l) => (
+          <label class="flex items-center gap-2">
+            <input type="number" min="0" max={l.qty} value="0" class="invoice-partial-qty w-16 px-1 py-0.5 border border-gray-300 rounded" data-line={l.line} />
+            <span>{t('admin.invoices.partialOf', { qty: l.qty })} {l.description}</span>
+          </label>
+        ))}
+        {remaining.shipping && (
+          <label class="flex items-center gap-2">
+            <input type="checkbox" class="invoice-partial-shipping" />
+            <span>{t('admin.invoices.partialShipping')}</span>
+          </label>
+        )}
+        <button type="button" class="invoice-partial-create px-2 py-0.5 rounded-lg border border-blue-300 text-blue-700 hover:bg-blue-50"
+          data-confirm={t('admin.invoices.finaliseConfirm')}>{t('admin.invoices.partialCreate')}</button>
+      </div>
+    </details>
+  )}
+
   {docs.length === 0 ? (
     <p class="text-xs text-gray-400 mt-1">{t('admin.invoices.none')}</p>
   ) : (
     <ul class="mt-1 space-y-1">
       {docs.map((d) => {
         const state = documentState(d);
+        const life = invoiceLifecycle(d, docs);
+        const number = documentNumberOf(d);
+        const enc = encodeURIComponent(d.id);
         return (
-          <li class="invoice-record text-xs text-gray-700 flex items-center gap-2 flex-wrap" data-record={d.id} data-state={state}>
+          <li class="invoice-record text-xs text-gray-700 flex items-center gap-2 flex-wrap" data-record={d.id} data-state={state} data-status={life} data-number={number ?? ''}>
             <span class="font-medium">{d.kind === 'invoice' ? t('admin.invoices.kindInvoice') : t('admin.invoices.kindMemo')}</span>
-            <span class="font-mono text-gray-400">{d.id.slice(d.id.lastIndexOf('.') + 1)}</span>
-            <span class={`px-2 py-0.5 rounded-full ${stateClass[state] ?? 'bg-gray-100'}`}>{stateLabel[state] ?? state}</span>
+            {number
+              ? <span class="font-mono font-semibold">{number}</span>
+              : <span class="font-mono text-gray-400">{d.id.slice(d.id.lastIndexOf('.') + 1)}</span>}
+            <span class={`px-2 py-0.5 rounded-full ${lifeClass[life] ?? 'bg-gray-100'}`}>{lifeLabel[life] ?? life}</span>
+            {issuerClass[state] && <span class={issuerClass[state]}>{stateLabel[state]}</span>}
             <span>{money(d.kind === 'credit_memo' ? -d.total_cents : d.total_cents, d.currency || order.currency)}</span>
             {d.kind === 'credit_memo' && (
-              <span class="text-gray-400">{t('admin.invoices.credits', { id: d.invoice_record_id.slice(d.invoice_record_id.lastIndexOf('.') + 1) })}</span>
+              <span class="text-gray-400">{t('admin.invoices.credits', { id: (() => { const inv = invoicesOf(docs).find((i) => i.id === d.invoice_record_id); return (inv && documentNumberOf(inv)) || d.invoice_record_id.slice(d.invoice_record_id.lastIndexOf('.') + 1); })() })}</span>
             )}
-            {state === 'issued' && d.issuer?.number && <span>{t('admin.invoices.issuerNumber', { number: d.issuer.number })}</span>}
+            {d.kind === 'invoice' && d.due_at && life === 'issued' && <span class="text-gray-500">{t('admin.invoices.due', { date: d.due_at })}</span>}
+            {d.kind === 'invoice' && d.paid_at && <span class="text-gray-500">{t('admin.invoices.paidOn', { date: d.paid_at.slice(0, 10) })}</span>}
             {d.issued_externally?.number && <span>{t('admin.invoices.externalNumber', { number: d.issued_externally.number })}</span>}
             {d.internal_reference && <span class="text-gray-500">{t('admin.invoices.internalReference', { ref: d.internal_reference })}</span>}
             {state === 'issued' && d.issuer?.late && <span class="text-gray-500">{t('admin.invoices.issuedLate')}</span>}
             {state === 'issue_failed' && d.issuer?.error && <span class="text-red-700">{d.issuer.error}</span>}
+            {life === 'failed' && d.archive_error && <span class="invoice-archive-error text-red-700">{t('admin.invoices.archiveFailed', { reason: d.archive_error.reason })}</span>}
             {state === 'issue_failed' && d.issuer?.retryable && (
               <span class="invoice-retry text-amber-700">
                 {d.issuer.next_attempt_at
@@ -92,31 +151,51 @@ const stateClass: Record<string, string> = {
                 {t('admin.invoices.declined', { reasons: (d.issuer.declined ?? []).map((x) => (x.id ? `${x.id}: ${x.reason}` : x.reason)).join('; ') })}
               </span>
             )}
+            {d.sent?.length ? <span class="text-gray-500">{t('admin.invoices.sentTo', { to: d.sent[d.sent.length - 1].to, date: d.sent[d.sent.length - 1].at.slice(0, 10) })}</span> : null}
             {d.kind === 'invoice' && d.vat_complete === false && <span class="text-amber-700">{t('admin.invoices.vatIncomplete')}</span>}
-            <a class="invoice-pdf text-blue-600 hover:underline" href={`/api/invoice-records/${encodeURIComponent(d.id)}/pdf`} target="_blank" rel="noopener">{t('admin.invoices.pdf')}</a>
+            <a class="invoice-pdf text-blue-600 hover:underline" href={`/api/invoice-records/${enc}/pdf`} target="_blank" rel="noopener">{t('admin.invoices.pdf')}</a>
+            <a class="invoice-print text-blue-600 hover:underline" href={`/invoices/${enc}/print`} target="_blank" rel="noopener">{t('admin.invoices.print')}</a>
+            <a class="invoice-thermal text-blue-600 hover:underline" href={`/invoices/${enc}/print?format=thermal`} target="_blank" rel="noopener">{t('admin.invoices.thermal')}</a>
             {canWrite && state === 'draft' && (
               <>
                 <button type="button" class="invoice-action underline text-blue-700" data-action="finalise" data-record={d.id} data-confirm={t('admin.invoices.finaliseConfirm')}>{t('admin.invoices.finalise')}</button>
                 <button type="button" class="invoice-action underline text-gray-500" data-action="cancel" data-record={d.id}>{t('admin.invoices.cancel')}</button>
               </>
             )}
-            {canWrite && (state === 'final' || state === 'issue_failed' || (state === 'issuing' && Date.now() - Date.parse(d.issuer?.attempted_at ?? '') > ISSUE_STALE_MS)) && (
+            {canWrite && d.status === 'final' && !order.erased_at && (
+              <button type="button" class="invoice-action underline text-blue-700" data-action="email" data-record={d.id} data-confirm={t('admin.invoices.emailConfirm')}>{t('admin.invoices.email')}</button>
+            )}
+            {canWrite && d.kind === 'invoice' && life === 'issued' && (
+              <button type="button" class="invoice-action underline text-green-700" data-action="pay" data-record={d.id}>{t('admin.invoices.markPaid')}</button>
+            )}
+            {canWrite && life === 'failed' && (
+              <button type="button" class="invoice-action underline text-red-700" data-action="archive" data-record={d.id}>{t('admin.invoices.archiveAgain')}</button>
+            )}
+            {canWrite && !d.number && (state === 'final' || state === 'issue_failed' || (state === 'issuing' && Date.now() - Date.parse(d.issuer?.attempted_at ?? '') > ISSUE_STALE_MS)) && (
               <button type="button" class="invoice-action underline text-gray-600" data-action="issued_externally" data-record={d.id} data-prompt={t('admin.invoices.markExternalPrompt')}>{t('admin.invoices.markExternal')}</button>
             )}
-            {canWrite && (state === 'issue_failed' || (state === 'final' && d.issuer?.status === 'declined')) && (
+            {canWrite && !(d.number && d.number_source === 'core') && (state === 'issue_failed' || (state === 'final' && d.issuer?.status === 'declined')) && (
               <button type="button" class="invoice-action underline text-red-700" data-action="issue" data-record={d.id}>{t('admin.invoices.retry')}</button>
             )}
-            {canWrite && d.kind === 'invoice' && d.status === 'final' && activeInvoice(docs)?.id === d.id && (
-              <button type="button" class="invoice-action underline text-purple-700" data-action="credit" data-record={d.id} data-confirm={t('admin.invoices.creditConfirm')}>{t('admin.invoices.credit')}</button>
+            {canWrite && d.kind === 'invoice' && d.status === 'final' && (life === 'issued' || life === 'paid') && (
+              <button type="button" class="invoice-action underline text-purple-700" data-action="cancel" data-record={d.id} data-confirm={t('admin.invoices.cancelFinalConfirm')}>{t('admin.invoices.cancelFinal')}</button>
             )}
           </li>
         );
       })}
     </ul>
   )}
+  {uncovered.map((r) => (
+    <p class="invoice-uncovered text-xs text-red-700 mt-1" data-refund={r.id}>
+      {t('admin.invoices.memoMissing', { refund: r.id, amount: money(r.amount_cents, order.currency) })}
+      {canWrite && <button type="button" class="invoice-action underline ml-1" data-action="sync">{t('admin.invoices.memoMake')}</button>}
+    </p>
+  ))}
   {docs.length > 0 && (
     <p class="text-xs text-gray-400 mt-1">
-      {context.issuer ? t('admin.invoices.issuerInUse', { issuer: context.issuer }) : (context.problem ?? t('admin.invoices.notTaxDocument'))}
+      {context.issuer
+        ? t('admin.invoices.issuerInUse', { issuer: context.issuer })
+        : (context.problem ?? (context.numbering === 'off' ? t('admin.invoices.notTaxDocument') : t('admin.invoices.coreNumbering')))}
     </p>
   )}
 </div>
@@ -124,8 +203,29 @@ const stateClass: Record<string, string> = {
 <script>
   // @ts-nocheck
   import { api } from '../../lib/apiClient';
+  const post = async (box, body, btn) => {
+    btn.disabled = true;
+    const res = await api.post(`/api/orders/${encodeURIComponent(box.dataset.order)}/invoice-records`, body);
+    if (res.ok) location.reload();
+    else {
+      alert(res.error || window.t('admin.invoices.failed'));
+      btn.disabled = false;
+    }
+  };
   // Dispatch on the data-action VALUE (the API's verb), never a translated label.
   document.addEventListener('click', async (e) => {
+    const partial = e.target.closest?.('.invoice-partial-create');
+    if (partial) {
+      const box = partial.closest('.invoice-records');
+      const lines = [...box.querySelectorAll('.invoice-partial-qty')]
+        .map((el) => ({ line: Number(el.dataset.line), qty: Number(el.value) }))
+        .filter((l) => Number.isInteger(l.qty) && l.qty > 0);
+      const shipping = !!box.querySelector('.invoice-partial-shipping')?.checked;
+      if (!lines.length && !shipping) return;
+      if (partial.dataset.confirm && !confirm(partial.dataset.confirm)) return;
+      await post(box, { action: 'create', finalise: true, lines, shipping }, partial);
+      return;
+    }
     const btn = e.target.closest?.('.invoice-action');
     if (!btn) return;
     const box = btn.closest('.invoice-records');
@@ -138,12 +238,6 @@ const stateClass: Record<string, string> = {
       if (number === null) return;
       if (number.trim()) body.number = number.trim();
     }
-    btn.disabled = true;
-    const res = await api.post(`/api/orders/${encodeURIComponent(box.dataset.order)}/invoice-records`, body);
-    if (res.ok) location.reload();
-    else {
-      alert(res.error || window.t('admin.invoices.failed'));
-      btn.disabled = false;
-    }
+    await post(box, body, btn);
   });
 </script>

@@ -4,21 +4,33 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Run by hand: Actions → CI → Run workflow, or
+  #   gh workflow run ci.yml --ref <branch>
+  workflow_dispatch:
 
+# The build tests run on their own only in the public repository, where
+# Actions minutes are free and its ruleset requires these checks before a PR
+# can land. In the private repository they run when started by hand: the owner
+# runs `scripts/gate.sh` locally and decides when CI is worth the minutes.
+# This file is shared through the public sync, so the switch is the
+# repository, not two copies of the workflow.
 jobs:
   build-test:
     name: Build + unit + smoke (Node ${{ matrix.node }})
+    if: github.repository == 'operator888/astrobaas' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       # One Node version failing should not hide the result on the other.
       fail-fast: false
       matrix:
-        # 22 is the floor (`engines.node` is >=22.12.0, and .nvmrc pins it), 24
-        # is current. Self-hosters run whatever their distro ships, so testing
-        # only the version the maintainer happens to use is how a project finds
-        # out about a runtime break from a bug report instead of from CI.
-        node: ['22', '24']
+        # 22 is the floor (`engines.node` is >=22.23.4, and .nvmrc pins it), 24
+        # and 26 are the maintained LTS lines (26 is the newest, and what the
+        # maintainer's servers run). Self-hosters run whatever their distro
+        # ships, so testing only the version the maintainer happens to use is
+        # how a project finds out about a runtime break from a bug report
+        # instead of from CI.
+        node: ['22', '24', '26']
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -63,6 +75,7 @@ jobs:
 
   e2e:
     name: Browser e2e (Playwright)
+    if: github.repository == 'operator888/astrobaas' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

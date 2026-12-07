@@ -303,6 +303,11 @@ Before exposing AstroBaaS to the public internet:
       production (`SEED_PASSWORD_REFUSED`); `ALLOW_SEED_PASSWORD=1` overrides it
       for a trusted private deployment.
 - [ ] Enabled two-factor auth on admin accounts (Profile → Two-factor).
+- [ ] Reviewed the staff password policy (Users → Password policy). The
+      defaults — 12 characters, the common-password list, no email in the
+      password, no reuse of the last 5 — follow NIST SP 800-63B. It applies when
+      a password is set; it does not force existing passwords to change, so ask
+      staff with old short passwords to change them.
 - [ ] Set `NODE_ENV=production`.
 - [ ] Set `HSTS_MAX_AGE` once TLS is genuinely in front of every request
       (`HSTS_INCLUDE_SUBDOMAINS=1`, `HSTS_PRELOAD=1` optional). It is **off by

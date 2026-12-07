@@ -50,7 +50,7 @@ const BUILT_IN_ROUTES = [
   'blog', 'captcha.js', 'consent', 'consent.js', 'contact', 'cookies', 'forgot-password', 'forms', 'healthz', 'legal',
   'llms.txt', 'login', 'metrics', 'newsletter', 'og', 'openapi.json', 'plugin-admin.js',
   'plugins.css', 'popup.js',
-  'readyz', 'receipt', 'receipt.pdf', 'reset-password', 'robots.txt', 'rss.xml', 'showcase',
+  'invoices', 'readyz', 'receipt', 'receipt.pdf', 'reset-password', 'robots.txt', 'rss.xml', 'showcase',
   'sitemap.xml', 't', 'theme.css', 'uploads',
 ] as const;
 

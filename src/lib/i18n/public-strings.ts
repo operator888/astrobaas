@@ -104,11 +104,11 @@ export interface PublicStrings {
    * (lib/commerce/invoice-records.ts).
    *
    * `notTaxDocument` is load-bearing in the same way `receipt.notInvoice` is:
-   * without an issuer, core never issues a legal document (owner decision —
-   * AstroBaaS is not a fiscal device), and the page must say so to whoever
-   * reads it. `internalReference` labels the shop's own counter as NOT an
-   * invoice number, because a second numbering that looked like one beside an
-   * issuer's would be worse than none.
+   * a record with no document number (core numbering off, an issue pending
+   * or failed, a draft) is not a document, and the page must say so to
+   * whoever reads it. `internalReference` labels the LEGACY counter as NOT an
+   * invoice number. A numbered record (core's number, or an issuer's) is
+   * headed "Invoice" / "Credit note" and prints `invoiceNo` / `creditNoteNo`.
    */
   invoice: {
     invoiceHeading: string;
@@ -144,6 +144,16 @@ export interface PublicStrings {
     netTotal: string;
     total: string;
     vatIncomplete: string;
+    invoiceNo: string;
+    creditNoteNo: string;
+    dueDate: string;
+    paymentTerms: string;
+    paid: string;
+    /** `{number}`, `{shop}`, `{order}` are substituted in the four below. */
+    emailSubjectInvoice: string;
+    emailSubjectMemo: string;
+    emailBodyInvoice: string;
+    emailBodyMemo: string;
   };
 }
 
@@ -220,6 +230,15 @@ const EN: PublicStrings = {
     netTotal: 'Net total',
     total: 'Total',
     vatIncomplete: 'This order was stored without a VAT breakdown that adds up, so no VAT analysis is shown.',
+    invoiceNo: 'Invoice number',
+    creditNoteNo: 'Credit note number',
+    dueDate: 'Due date',
+    paymentTerms: 'Payment terms',
+    paid: 'Paid',
+    emailSubjectInvoice: 'Invoice {number} from {shop}',
+    emailSubjectMemo: 'Credit note {number} from {shop}',
+    emailBodyInvoice: 'Hello,\n\nplease find attached invoice {number} for your order {order}.',
+    emailBodyMemo: 'Hello,\n\nplease find attached credit note {number} for your order {order}.',
   },
 };
 
@@ -308,6 +327,15 @@ const CATALOGUE: Record<string, PublicStrings> = {
       netTotal: 'Σύνολο καθαρής αξίας',
       total: 'Σύνολο',
       vatIncomplete: 'Η παραγγελία αποθηκεύτηκε χωρίς ανάλυση ΦΠΑ που να συμφωνεί, γι\' αυτό δεν εμφανίζεται ανάλυση ΦΠΑ.',
+      invoiceNo: 'Αριθμός τιμολογίου',
+      creditNoteNo: 'Αριθμός πιστωτικού',
+      dueDate: 'Ημερομηνία λήξης',
+      paymentTerms: 'Όροι πληρωμής',
+      paid: 'Εξοφλήθηκε',
+      emailSubjectInvoice: 'Τιμολόγιο {number} από {shop}',
+      emailSubjectMemo: 'Πιστωτικό {number} από {shop}',
+      emailBodyInvoice: 'Γεια σας,\n\nσας επισυνάπτουμε το τιμολόγιο {number} για την παραγγελία σας {order}.',
+      emailBodyMemo: 'Γεια σας,\n\nσας επισυνάπτουμε το πιστωτικό {number} για την παραγγελία σας {order}.',
     },
   },
   de: {
@@ -383,6 +411,15 @@ const CATALOGUE: Record<string, PublicStrings> = {
       netTotal: 'Netto gesamt',
       total: 'Gesamt',
       vatIncomplete: 'Diese Bestellung wurde ohne stimmige MwSt.-Aufschlüsselung gespeichert, daher wird keine MwSt.-Analyse gezeigt.',
+      invoiceNo: 'Rechnungsnummer',
+      creditNoteNo: 'Gutschriftnummer',
+      dueDate: 'Fällig am',
+      paymentTerms: 'Zahlungsbedingungen',
+      paid: 'Bezahlt',
+      emailSubjectInvoice: 'Rechnung {number} von {shop}',
+      emailSubjectMemo: 'Gutschrift {number} von {shop}',
+      emailBodyInvoice: 'Guten Tag,\n\nanbei erhalten Sie die Rechnung {number} zu Ihrer Bestellung {order}.',
+      emailBodyMemo: 'Guten Tag,\n\nanbei erhalten Sie die Gutschrift {number} zu Ihrer Bestellung {order}.',
     },
   },
 };

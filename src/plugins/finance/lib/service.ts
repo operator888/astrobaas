@@ -29,8 +29,8 @@ import {
   FinanceError, asObj, normArticle, normCompany, normContact, normExpenseLines, normLines, normRecurring,
   normSkonto, readCents, readDate, str, treatment as readTreatment,
 } from './normalize';
-import { DEFAULT_COMPANY, DEFAULT_SETTINGS } from './defaults';
-import { buildCii, preflight } from './einvoice-cii';
+import { DEFAULT_COMPANY, DEFAULT_SETTINGS, localDate, textsFor } from './defaults';
+import { buildCii, preflight, sellerIdentifiable } from './einvoice-cii';
 import { renderDocumentPdf, renderDunningPdf, pdfFilename } from './pdf';
 import { archiveFile, readArchived } from './archive';
 import { autoMatch, suggestMatches, type OpenItem } from './matching';
@@ -76,6 +76,16 @@ export interface Deps {
    */
   emailStatus?: () => { active: boolean; label: string | null };
   now?: () => Date;
+  /**
+   * Claim a document number for good, ACROSS processes: true for the first
+   * caller ever, false for every later one. The host backs it with an atomic
+   * counter on the shared database (LocalDB.nextSequence), so two replicas
+   * finalizing at once can never issue the same number. Absent (tests, a
+   * single process), the in-process lock and the number registry decide.
+   */
+  claimNumber?: (key: string) => Promise<boolean>;
+  /** Called after the module settings were saved — the host mirrors the shop-billing switch into core settings. */
+  settingsSaved?: (s: FinanceSettings) => Promise<void>;
 }
 
 /* ------------------------------------------------------------------ *
@@ -245,6 +255,7 @@ export class Finance {
     }
     await this.store.put(COL.config, 'settings', next as unknown as Record<string, unknown>);
     await this.log(actor, 'settings.update', 'settings', 'settings', 'Module settings updated');
+    await this.deps.settingsSaved?.(next);
     return next;
   }
 
@@ -319,13 +330,24 @@ export class Finance {
       const now = this.stamp();
       const contact: Contact = { ...data, id: id('ct'), created_at: now, updated_at: now };
       // Numbers and DATEV accounts are assigned here so they are stable.
+      // Claimed across processes like document numbers: a customer number is
+      // the DATEV personal account, and two contacts on one account mix up
+      // two customers' open items at the Steuerberater.
+      const claimed = async (kind: string, n: number) => {
+        let k = n;
+        for (let guard = 0; this.deps.claimNumber && !(await this.deps.claimNumber(`finance-${kind}:${k}`)); guard++) {
+          if (guard > 1000) throw new FinanceError('Could not claim a free contact number; try again.', 503);
+          k++;
+        }
+        return k;
+      };
       if (contact.roles.customer && !contact.customer_number) {
         const max = contacts.reduce((m, c) => Math.max(m, Number(c.customer_number) || 0), settings.next_debitor - 1);
-        contact.customer_number = String(max + 1);
+        contact.customer_number = String(await claimed('debitor', max + 1));
       }
       if (contact.roles.vendor && !contact.vendor_number) {
         const max = contacts.reduce((m, c) => Math.max(m, Number(c.vendor_number) || 0), settings.next_kreditor - 1);
-        contact.vendor_number = String(max + 1);
+        contact.vendor_number = String(await claimed('kreditor', max + 1));
       }
       if (!contact.datev_account) {
         const n = Number(contact.roles.customer ? contact.customer_number : contact.vendor_number);
@@ -523,7 +545,7 @@ export class Finance {
       : undefined;
     const skonto = type !== 'invoice' ? undefined
       : 'skonto' in i ? normSkonto(i.skonto) : base.id ? base.skonto : (contact?.skonto ?? company.default_skonto);
-    const texts = settings.texts;
+    const texts = textsFor(company.document_language, settings).texts;
     const defaultIntro = type === 'quote' ? texts.quote_intro : type === 'credit_note' ? texts.credit_note_intro : texts.invoice_intro;
     const defaultClosing = type === 'quote' ? texts.quote_closing : texts.invoice_closing;
     return {
@@ -658,7 +680,12 @@ export class Finance {
         ? 'The invoice total is negative — issue a credit note instead.'
         : 'The credit note total is negative — enter the amounts as positive values.');
     }
-    if (d.type !== 'quote' && d.einvoice_format !== 'pdf') {
+    // A ZUGFeRD the seller cannot be identified in (BR-CO-26) would be an
+    // invalid e-invoice; it is issued as a plain PDF instead (see finalize).
+    // An XRechnung is asked for by name, so that stays an error.
+    const plainPdf = d.einvoice_format === 'zugferd' && !sellerIdentifiable(probe);
+    if (plainPdf) warnings.push('This document will be issued as a plain PDF without e-invoice XML: your company has no USt-IdNr. or commercial register number, which an e-invoice needs (EN 16931 BR-CO-26).');
+    if (d.type !== 'quote' && d.einvoice_format !== 'pdf' && !plainPdf) {
       const pf = preflight(probe, d.einvoice_format === 'xrechnung' ? 'xrechnung' : 'en16931');
       errors.push(...pf.errors.filter((e) => !/finalize it first/.test(e)));
       warnings.push(...pf.warnings);
@@ -723,14 +750,7 @@ export class Finance {
       const period = periodKey(series, issue);
       const counterKey = `${d.type}:${period}`;
       const counter = await this.store.get<Counter>(COL.counters, counterKey);
-      let { number, counter: nextCounter } = nextNumber(series, issue, counter);
-      // Belt and braces: never reuse a number that was ever issued, even if a
-      // counter was reset or a pattern changed into an older one.
-      let guard = 0;
-      while (await this.store.get(COL.numbers, number)) {
-        if (++guard > 1000) throw new FinanceError('Could not find a free document number; check the number series.', 500);
-        ({ number, counter: nextCounter } = nextNumber(series, issue, nextCounter));
-      }
+      let { number, counter: nextCounter } = await this.freeNumber(series, issue, counter);
       const contact = d.contact_id ? await this.store.get<Contact>(COL.contacts, d.contact_id) : undefined;
       const recipient = contact ? { ...this.recipientFromContact(contact), ...pickDefined(d.recipient) } : d.recipient;
       // Down payments are re-read: one cancelled since the draft was saved
@@ -756,9 +776,22 @@ export class Finance {
       };
       // XRechnung cannot express an out-of-scope (category O) invoice.
       if (finalized.einvoice_format === 'xrechnung' && totals.groups.some((g) => g.category === 'O')) finalized.einvoice_format = 'zugferd';
-      const artefacts = await this.renderArtefacts(finalized, contact);
-      finalized.archived_pdf_id = artefacts.pdfId;
-      finalized.archived_xml_id = artefacts.xmlId;
+      // A seller an e-invoice cannot identify (BR-CO-26): a plain PDF, never an invalid ZUGFeRD.
+      if (finalized.einvoice_format === 'zugferd' && !sellerIdentifiable(finalized)) finalized.einvoice_format = 'pdf';
+      // The number is CLAIMED once the documents carrying it are rendered:
+      // the lock above is per process, and several processes may share one
+      // database. A claim lost to another process means that number is
+      // taken — render again with the next. Claiming after rendering means a
+      // failed rendering costs no number.
+      for (let round = 0; ; round++) {
+        finalized.number = number;
+        const artefacts = await this.renderArtefacts(finalized, contact);
+        finalized.archived_pdf_id = artefacts.pdfId;
+        finalized.archived_xml_id = artefacts.xmlId;
+        if (!this.deps.claimNumber || await this.deps.claimNumber(`finance:${number}`)) break;
+        if (round >= 20) throw new FinanceError('Could not claim a free document number; another process keeps taking them. Try again.', 503);
+        ({ number, counter: nextCounter } = await this.freeNumber(series, issue, nextCounter));
+      }
       finalized.content_hash = sha256(canonical({ number, issue: finalized.issue_date, recipient, seller: company, lines: d.lines, totals, treatment: d.tax_treatment, ...(d.reference ? { reference: d.reference } : {}) }));
       // Order: claim the number first, then write the document.
       await this.store.put(COL.numbers, number, { document_id: d.id, at: this.stamp() });
@@ -772,6 +805,24 @@ export class Finance {
     });
     this.deps.fire?.(`${result.type === 'quote' ? 'quote' : result.type === 'credit_note' ? 'credit_note' : 'invoice'}.finalized`, publicDoc(result));
     return result;
+  }
+
+  /**
+   * The next number of a series that was never issued — not by this module,
+   * not by an import. Belt and braces: a counter that was reset, or a pattern
+   * changed back into an older one, must never hand out a used number. The
+   * registry is read in one go on the first collision, so an import of
+   * thousands of numbers on the same pattern is skipped in memory.
+   */
+  private async freeNumber(series: FinanceSettings['series'][DocumentType], issue: string, counter: Counter | undefined): Promise<{ number: string; counter: Counter }> {
+    let next = nextNumber(series, issue, counter);
+    if (!(await this.store.get(COL.numbers, next.number))) return next;
+    const taken = new Set((await this.store.list(COL.numbers, ALL)).map((r) => r.id));
+    for (let guard = 0; taken.has(next.number); guard++) {
+      if (guard > 1_000_000) throw new FinanceError('Could not find a free document number; check the number series.', 500);
+      next = nextNumber(series, issue, next.counter);
+    }
+    return next;
   }
 
   private async renderArtefacts(d: FinanceDocument, contact?: Contact): Promise<{ pdfId?: string; xmlId?: string }> {
@@ -805,6 +856,9 @@ export class Finance {
     if (d.archived_pdf_id) {
       const a = await readArchived(d.archived_pdf_id);
       if (a) return { bytes: a.bytes, filename: pdfFilename(prefix, d.number) };
+      // The archived PDF IS the document (GoBD). A fresh rendering would look
+      // the same and be something else — never hand one out in its place.
+      throw archiveGone(d, 'PDF');
     }
     const company = d.seller ?? await this.company();
     const contact = d.contact_id ? await this.store.get<Contact>(COL.contacts, d.contact_id) : undefined;
@@ -819,6 +873,7 @@ export class Finance {
     if (d.archived_xml_id) {
       const a = await readArchived(d.archived_xml_id);
       if (a) return { xml: a.bytes.toString('utf8'), filename: `${d.number}.xml` };
+      throw archiveGone(d, 'XML');
     }
     const profile = d.einvoice_format === 'xrechnung' ? 'xrechnung' : 'en16931';
     return { xml: buildCii(d, profile), filename: `${d.number}.xml` };
@@ -936,13 +991,14 @@ export class Finance {
       if (finalDoc) throw new FinanceError(`Down-payment invoice ${inv.number} is deducted by final invoice ${finalDoc.number} — cancel the final invoice first.`, 409);
     }
     const settings = await this.settings();
+    const cnLang = inv.seller?.document_language || (await this.company()).document_language || 'de';
     const cn = await this.createDocument({
       type: 'credit_note', contact_id: inv.contact_id, recipient: inv.recipient,
       lines: inv.lines.map((l) => ({ ...l, id: undefined })), tax_treatment: inv.tax_treatment, price_mode: inv.price_mode,
       currency: inv.currency, einvoice_format: inv.einvoice_format === 'xrechnung' ? 'xrechnung' : inv.einvoice_format,
       service_date: inv.service_date, service_date_end: inv.service_date_end,
-      intro: `${settings.texts.credit_note_intro}${reason ? `\n${reason}` : ''}`,
-      title: `${DOC_STRINGS[(inv.seller?.document_language) || 'de'].credit_note} zu ${inv.number}`,
+      intro: `${textsFor(cnLang, settings).texts.credit_note_intro}${reason ? `\n${reason}` : ''}`,
+      title: `${DOC_STRINGS[cnLang].credit_note} ${cnLang === 'en' ? 'for' : 'zu'} ${inv.number}`,
     }, actor, { refers_to_id: inv.id, refers_to_number: inv.number });
     if (inv.deducts?.length) {
       // A final invoice declared only the remainder after its down payments;
@@ -1124,10 +1180,11 @@ export class Finance {
     const lang = company.document_language || 'de';
     const typeName = DOC_STRINGS[lang][d.type];
     const link = await this.publicLink(d);
+    const texts = textsFor(lang, settings).texts;
     const fill = (tpl: string) => tpl
       .replace(/\{type\}/g, typeName).replace(/\{number\}/g, d.number ?? '')
       .replace(/\{company\}/g, legalName(company)).replace(/\{amount\}/g, formatMoney(dueCents(d), d.currency, lang))
-      .replace(/\{link\}/g, link).replace(/\{due\}/g, d.due_date ?? '');
+      .replace(/\{link\}/g, link).replace(/\{due\}/g, localDate(d.due_date, lang));
     const pdf = await this.documentPdf(did);
     const attachments = [{ filename: pdf.filename, contentType: 'application/pdf', content: pdf.bytes }];
     if (d.einvoice_format === 'xrechnung') {
@@ -1136,8 +1193,8 @@ export class Finance {
     }
     await this.deps.sendEmail!({
       to,
-      subject: str(i.subject, 300) ?? fill(settings.texts.email_subject),
-      text: str(i.message, 8000) ?? fill(settings.texts.email_body),
+      subject: str(i.subject, 300) ?? fill(texts.email_subject),
+      text: str(i.message, 8000) ?? fill(texts.email_body),
       replyTo: company.email || undefined,
       attachments,
     });
@@ -1173,7 +1230,7 @@ export class Finance {
     return all.filter((r) => r.document_id === did).sort((a, b) => a.level - b.level || a.date.localeCompare(b.date));
   }
 
-  async createDunning(did: string, input: unknown, actor: string): Promise<{ document: FinanceDocument; pdf_id: string; fee_cents: number; interest_cents: number }> {
+  async createDunning(did: string, input: unknown, actor: string): Promise<{ document: FinanceDocument; pdf_id: string; fee_cents: number; interest_cents: number; sent_to?: string }> {
     const i = asObj(input);
     const d = await this.getDocument(did);
     if (d.type !== 'invoice' || !(d.status === 'open' || d.status === 'partially_paid')) throw new FinanceError('Only open invoices can be dunned.', 409);
@@ -1202,31 +1259,33 @@ export class Finance {
     const company = d.seller ?? await this.company();
     const contact = d.contact_id ? await this.store.get<Contact>(COL.contacts, d.contact_id) : undefined;
     const lang = company.document_language || 'de';
+    const lt = textsFor(lang, s);
+    const title = lt.titles[idx];
     const greeting = lang === 'de' ? 'Sehr geehrte Damen und Herren,' : 'Dear Sir or Madam,';
-    const body = `${greeting}\n\n${s.dunning.texts[idx].replace(/\{pay_by\}/g, payBy.split('-').reverse().join('.'))}\n\n${lang === 'de' ? 'Mit freundlichen Grüßen' : 'Kind regards'}\n${company.contact_person || legalName(company)}`;
+    const body = `${greeting}\n\n${lt.dunning[idx].replace(/\{pay_by\}/g, localDate(payBy, lang))}\n\n${lang === 'de' ? 'Mit freundlichen Grüßen' : 'Kind regards'}\n${company.contact_person || legalName(company)}`;
     const pdf = await renderDunningPdf({
-      level, title: s.dunning.titles[idx], body, date: today, recipient: d.recipient,
+      level, title, body, date: today, recipient: d.recipient,
       invoices: [{ number: d.number!, date: d.issue_date!, due_date: d.due_date, gross_cents: dueCents(d), paid_cents: d.paid_cents }],
       fee_cents: fee, interest_cents: interest, currency: d.currency, pay_by: payBy, customerNumber: contact?.customer_number,
     }, company, { fontBytes: await this.deps.fontBytes(), now: this.now() });
-    const meta = await archiveFile(pdf, `${s.dunning.titles[idx]}-${d.number}.pdf`, 'pdf');
+    const meta = await archiveFile(pdf, `${title}-${d.number}.pdf`, 'pdf');
     const rec = { id: id('dun'), document_id: did, level, date: today, fee_cents: fee, interest_cents: interest, pdf_id: meta.id, sent_to: undefined as string | undefined };
     if (i.send && d.recipient.email) {
       this.requireRealEmail();
       await this.deps.sendEmail!({
         to: d.recipient.email,
-        subject: `${s.dunning.titles[idx]}: ${d.number}`,
+        subject: `${title}: ${d.number}`,
         text: body,
         replyTo: company.email || undefined,
-        attachments: [{ filename: `${s.dunning.titles[idx]}-${d.number}.pdf`.replace(/[^A-Za-z0-9._-]/g, '_'), contentType: 'application/pdf', content: pdf }],
+        attachments: [{ filename: `${title}-${d.number}.pdf`.replace(/[^A-Za-z0-9._-]/g, '_'), contentType: 'application/pdf', content: pdf }],
       });
       rec.sent_to = d.recipient.email;
     }
     await this.store.put(COL.dunnings, rec.id, rec as unknown as Record<string, unknown>);
     const next = await this.patchDocument(did, () => ({ dunning_level: level, last_dunning_at: today }));
-    await this.log(actor, 'dunning.create', 'invoice', did, `Level ${level} (${s.dunning.titles[idx]})`);
+    await this.log(actor, 'dunning.create', 'invoice', did, `Level ${level} (${title})${rec.sent_to ? `, sent to ${rec.sent_to}` : ''}`);
     this.deps.fire?.('invoice.dunned', { ...publicDoc(next), dunning_level: level });
-    return { document: next, pdf_id: meta.id, fee_cents: fee, interest_cents: interest };
+    return { document: next, pdf_id: meta.id, fee_cents: fee, interest_cents: interest, sent_to: rec.sent_to };
   }
 
   /* ----------------------------- expenses ----------------------------- */
@@ -1285,6 +1344,14 @@ export class Finance {
     }
     const net = lines.reduce((s, l) => s + l.net_cents, 0);
     const reverse = 'reverse_charge' in i ? !!i.reverse_charge : before?.reverse_charge ?? false;
+    // Only where the rate can still be chosen: a new or draft expense, or one
+    // being switched to reverse charge now. A booked expense stored at 0 %
+    // before this rule cannot change its amounts (see above); refusing it
+    // would block every later edit (status, category, note) — the VAT return
+    // names it instead.
+    if (reverse && (!before || before.status === 'draft' || !before.reverse_charge) && lines.some((l) => !l.tax_rate)) {
+      throw new FinanceError('A reverse-charge expense needs the German VAT rate you owe on each line (19 % or 7 %), even though the supplier charged none.', 422);
+    }
     const tax = reverse ? 0 : lines.reduce((s, l) => s + l.tax_cents, 0);
     if (reverse) lines = lines.map((l) => ({ ...l, tax_cents: 0 }));
     const now = this.stamp();
@@ -1340,7 +1407,7 @@ export class Finance {
    * READ into a complete expense; anything else becomes a draft with the file
    * attached, for the user (or the AI reader) to fill in.
    */
-  async uploadReceipt(bytes: Uint8Array, filename: string, actor: string): Promise<{ expense: Expense; parsed?: ParsedEInvoice; duplicate?: boolean }> {
+  async uploadReceipt(bytes: Uint8Array, filename: string, actor: string): Promise<{ expense: Expense; parsed?: ParsedEInvoice; duplicate?: boolean; warnings?: string[] }> {
     // A file the archive or the XML reader refuses is the uploader's problem
     // (wrong type, too large, malformed) — answer 422, not a server error.
     const meta = await archiveFile(bytes, filename).catch((e: Error) => { throw new FinanceError(e.message, 422); });
@@ -1357,15 +1424,24 @@ export class Finance {
         throw new FinanceError('This e-invoice was issued BY your company — it is an outgoing invoice, not an expense.', 422);
       }
       const reverse = parsed.groups.some((g) => g.category === 'AE');
+      // A reverse-charge invoice carries rate 0 — the SUPPLIER charges no VAT.
+      // The recipient owes German VAT on it (Kz 47/85) and deducts it again
+      // (Kz 67), at the German rate: 19 % unless the line is changed to 7 %.
+      // Kept at 0, both Kennzahlen came out empty while DATEV booked 19 %.
       const lines = parsed.groups.length
-        ? parsed.groups.map((g) => ({ category: 'other', net_cents: g.net_cents, tax_rate: g.rate, tax_cents: g.tax_cents, description: parsed.lines[0]?.name }))
+        ? parsed.groups.map((g) => ({ category: 'other', net_cents: g.net_cents, tax_rate: g.category === 'AE' && !g.rate ? 19 : g.rate, tax_cents: g.tax_cents, description: parsed.lines[0]?.name }))
         : [{ category: 'other', net_cents: parsed.net_cents, tax_rate: 0, tax_cents: parsed.tax_cents }];
+      // Category K is an intra-Community ACQUISITION of goods (Kz 89/93 + 61),
+      // which this module does not declare yet: say so on the expense rather
+      // than book it as a plain 0 % purchase without a word.
+      const acquisition = parsed.groups.some((g) => g.category === 'K');
       const sign = parsed.type === 'credit_note' ? -1 : 1;
       const expense = await this.saveExpense(null, {
         supplier_name: parsed.seller.name, supplier_vat_id: parsed.seller.vat_id, supplier_country: parsed.seller.country,
         invoice_number: parsed.number, date: parsed.issue_date, due_date: parsed.due_date, service_date: parsed.service_date,
         currency: parsed.currency, reverse_charge: reverse, status: 'open',
         lines: lines.map((l) => ({ ...l, net_cents: l.net_cents * sign, tax_cents: l.tax_cents * sign })),
+        ...(acquisition ? { note: ACQUISITION_NOTE } : {}),
       }, actor, {
         source: 'einvoice', file_id: meta.kind === 'pdf' ? meta.id : undefined, file_name: meta.name,
         xml_file_id: meta.kind === 'xml' ? meta.id : (await archiveFile(new TextEncoder().encode(xml), `${parsed.number}.xml`, 'xml')).id,
@@ -1374,13 +1450,33 @@ export class Finance {
       if (!reverse && Math.abs(expense.gross_cents) !== Math.abs(parsed.gross_cents) && parsed.gross_cents) {
         await this.log(actor, 'expense.warning', 'expense', expense.id, `Sum of VAT groups differs from the invoice total (${parsed.gross_cents})`);
       }
-      return { expense, parsed };
+      if (acquisition) await this.log(actor, 'expense.warning', 'expense', expense.id, ACQUISITION_NOTE);
+      return { expense, parsed, ...(acquisition ? { warnings: [ACQUISITION_NOTE] } : {}) };
     }
     const expense = await this.saveExpense(null, {
       supplier_name: filename.replace(/\.[a-z0-9]+$/i, '').slice(0, 80) || 'Unbekannt',
       lines: [{ category: 'other', net_cents: 0, tax_rate: 19, tax_cents: 0 }], status: 'draft', create_contact: false,
     }, actor, { source: 'upload', file_id: meta.id, file_name: meta.name });
     return { expense };
+  }
+
+  /**
+   * Attach the receipt to an expense that has none yet — the expense booked
+   * from a bank line, the standing expense whose invoice arrived later. Write
+   * once: a receipt already attached is the record and is never replaced.
+   */
+  attachReceipt(eid: string, bytes: Uint8Array, filename: string, actor: string): Promise<Expense> {
+    return withExpenseLock(async () => {
+      const e = await this.getExpense(eid);
+      if (e.file_id || e.xml_file_id) throw new FinanceError('This expense already has its receipt; it is kept as it is (GoBD).', 409);
+      const meta = await archiveFile(bytes, filename).catch((err: Error) => { throw new FinanceError(err.message, 422); });
+      const next: Expense = meta.kind === 'xml'
+        ? { ...e, xml_file_id: meta.id, file_name: meta.name, updated_at: this.stamp() }
+        : { ...e, file_id: meta.id, file_name: meta.name, updated_at: this.stamp() };
+      await this.store.put(COL.expenses, e.id, next as unknown as Record<string, unknown>);
+      await this.log(actor, 'expense.receipt', 'expense', e.id, `Receipt ${meta.name} attached (${meta.sha256.slice(0, 12)})`);
+      return next;
+    });
   }
 
   /* ----------------------------- bank ----------------------------- */
@@ -1853,7 +1949,14 @@ export class Finance {
 
   private async inboundSaleOnce(i: Record<string, unknown>, ref: string, source: string, actor: string): Promise<{ document: FinanceDocument; created: boolean }> {
     const existing = await this.store.get<{ document_id: string }>(COL.refs, ref);
-    if (existing) return { document: await this.getDocument(existing.document_id), created: false };
+    if (existing) {
+      // The ref is written with the DRAFT, so a sale whose finalize (or
+      // payment) failed — company profile incomplete, a disk error — left a
+      // draft behind. A retry resumes it instead of answering with the stale
+      // draft for ever.
+      const prior = await this.getDocument(existing.document_id);
+      return { document: await this.completeInboundSale(prior, i, actor), created: false };
+    }
     const cust = asObj(i.customer);
     const contact = await this.upsertContact({
       kind: cust.company_name ? 'company' : 'person',
@@ -1865,27 +1968,141 @@ export class Finance {
       tax_treatment: i.tax_treatment, issue_date: i.issue_date, service_date: i.service_date,
       intro: i.intro, title: i.title, einvoice_format: i.einvoice_format, currency: i.currency,
     }, actor, { source, external_ref: ref });
+    return { document: await this.completeInboundSale(doc, i, actor), created: true };
+  }
+
+  /**
+   * Take an inbound sale as far as it asked: finalized, then paid, then
+   * mailed. Each step runs only if it has not happened yet, so the first
+   * delivery and any retry after a failure end in the same place.
+   */
+  private async completeInboundSale(doc: FinanceDocument, i: Record<string, unknown>, actor: string): Promise<FinanceDocument> {
     let final = doc;
-    if (i.finalize !== false) {
-      final = await this.finalize(doc.id, actor);
-      const paid = asObj(i.paid);
-      if (i.paid) {
-        const paidCents = 'amount_cents' in paid || 'amount' in paid ? readCents(paid, 'amount') : dueCents(final);
-        // Gross prices re-split into net + VAT per rate can land a cent or two
-        // above what the checkout charged. That is a rounding difference, not
-        // an open receivable to dun: write it off.
-        const diff = dueCents(final) - paidCents;
-        const roundingOnly = diff > 0 && diff <= Math.max(2, final.lines.length);
-        const r = await this.recordPayment(final.id, {
-          ...(roundingOnly ? { settle: 'difference' } : {}),
-          amount_cents: paidCents,
-          date: paid.date, method: paid.method ?? 'other', reference: paid.reference,
-        }, actor);
-        final = r.document;
-      }
-      if (i.send_email && final.recipient.email && this.deps.sendEmail) final = await this.sendDocument(final.id, {}, actor);
+    if (i.finalize === false) return final;
+    if (final.status === 'draft') final = await this.finalize(final.id, actor);
+    if (i.paid && final.type === 'invoice' && final.status === 'open' && final.paid_cents === 0) {
+      final = await this.payInbound(final, asObj(i.paid), actor);
     }
-    return { document: final, created: true };
+    if (i.send_email && !final.sent_at && final.recipient.email && this.deps.sendEmail) final = await this.sendDocument(final.id, {}, actor);
+    return final;
+  }
+
+  private async payInbound(final: FinanceDocument, paid: Record<string, unknown>, actor: string): Promise<FinanceDocument> {
+    const paidCents = 'amount_cents' in paid || 'amount' in paid ? readCents(paid, 'amount') : dueCents(final);
+    // Gross prices re-split into net + VAT per rate can land a cent or two
+    // above what the checkout charged. That is a rounding difference, not
+    // an open receivable to dun: write it off.
+    const diff = dueCents(final) - paidCents;
+    const roundingOnly = diff !== 0 && Math.abs(diff) <= Math.max(2, final.lines.length);
+    // An invoice writes the rounding cent off (it lowers revenue, § 17 UStG);
+    // a credit note's "payment" is the refund itself, which settles exactly
+    // what the credit note says.
+    const writeOff = roundingOnly && diff > 0 && final.type === 'invoice';
+    const r = await this.recordPayment(final.id, {
+      ...(writeOff ? { settle: 'difference' } : {}),
+      amount_cents: roundingOnly && final.type !== 'invoice' ? dueCents(final) : paidCents,
+      date: paid.date, method: paid.method ?? 'other', reference: paid.reference,
+    }, actor);
+    return r.document;
+  }
+
+  /** The finance document an integration's idempotency ref points at, if any. */
+  async documentByRef(ref: string): Promise<FinanceDocument | undefined> {
+    const r = await this.store.get<{ document_id: string }>(COL.refs, ref);
+    return r ? this.store.get<FinanceDocument>(COL.documents, r.document_id) : undefined;
+  }
+
+  /**
+   * Record the payment of an inbound sale that was invoiced BEFORE it was
+   * paid (a bank transfer whose invoice was issued on shipping). Only an
+   * open, unpaid invoice is touched, so a second call — another status
+   * change, a retried webhook — books nothing twice.
+   */
+  settleInbound(ref: string, paid: Record<string, unknown>, actor: string): Promise<FinanceDocument | undefined> {
+    return singleFlight(`settle:${ref}`, async () => {
+      const d = await this.documentByRef(ref);
+      if (!d || d.type !== 'invoice' || d.status !== 'open' || d.paid_cents !== 0) return d;
+      return this.payInbound(d, paid, actor);
+    });
+  }
+
+  /**
+   * A credit note for a refund in another system (the shop's credit memo),
+   * against the invoice that system's sale became. Idempotent on `source` +
+   * `external_id`, like a sale; finalized at once; the refund itself is
+   * recorded as the credit note's payment, so it is not left as money owed.
+   */
+  inboundCredit(input: unknown, actor: string): Promise<{ document: FinanceDocument; created: boolean }> {
+    const i = asObj(input);
+    const source = str(i.source, 40);
+    const externalId = str(i.external_id, 160);
+    const invoiceRef = str(i.invoice_ref, 200);
+    if (!source || !externalId || !invoiceRef) throw new FinanceError('"source", "external_id" and "invoice_ref" are required.');
+    const ref = `${source}:${externalId}`;
+    let first = false;
+    return singleFlight(`credit:${ref}`, async () => {
+      first = true;
+      const existing = await this.store.get<{ document_id: string }>(COL.refs, ref);
+      if (existing) return { document: await this.completeInboundCredit(await this.getDocument(existing.document_id), i, actor), created: false };
+      const inv = await this.documentByRef(invoiceRef);
+      if (!inv || inv.type !== 'invoice' || inv.status === 'draft') throw new FinanceError(`No finalized invoice for ${invoiceRef} — the credit cannot be booked against it.`, 409);
+      // A cancelled invoice was already reversed by its Storno; crediting it
+      // again would lower revenue and VAT twice.
+      if (inv.status === 'cancelled') throw new FinanceError(`Invoice ${inv.number} was cancelled (Storno) — this credit would reverse it a second time. Book it by hand.`, 409);
+      const lang = inv.seller?.document_language || 'de';
+      const cn = await this.createDocument({
+        type: 'credit_note', contact_id: inv.contact_id, recipient: inv.recipient, lines: i.lines,
+        tax_treatment: inv.tax_treatment, price_mode: i.price_mode ?? inv.price_mode, currency: inv.currency,
+        einvoice_format: inv.einvoice_format, service_date: inv.service_date, service_date_end: inv.service_date_end,
+        title: `${DOC_STRINGS[lang].credit_note} ${lang === 'en' ? 'for' : 'zu'} ${inv.number}`,
+        ...(i.intro ? { intro: i.intro } : {}),
+      }, actor, { source, external_ref: ref, refers_to_id: inv.id, refers_to_number: inv.number });
+      return { document: await this.completeInboundCredit(cn, i, actor), created: true };
+    }).then((r) => (first ? r : { document: r.document, created: false }));
+  }
+
+  /**
+   * Settle an invoice against open credit notes filed under `creditRefPrefix`
+   * (Verrechnung): a shop correction credits the old invoice in full, without
+   * money moving, and the corrected invoice is paid with that credit. Both
+   * sides get an `offset` entry, which — like a Storno's — cannot be removed.
+   * Idempotent: only what is still open on both sides moves.
+   */
+  offsetCorrections(invoiceId: string, creditRefPrefix: string, actor: string): Promise<FinanceDocument> {
+    return withLock(async () => {
+      let inv = await this.getDocument(invoiceId);
+      if (inv.type !== 'invoice' || inv.status === 'draft' || inv.status === 'cancelled') return inv;
+      const credits = (await this.listDocuments({ type: 'credit_note' }))
+        .filter((d) => d.external_ref?.startsWith(creditRefPrefix) && d.status !== 'draft' && d.status !== 'cancelled')
+        .sort((a, b) => a.created_at.localeCompare(b.created_at));
+      for (const cn of credits) {
+        const owed = dueCents(inv) - inv.paid_cents;
+        const left = dueCents(cn) - cn.paid_cents;
+        const amount = Math.min(owed, left);
+        if (amount <= 0) continue;
+        const date = inv.issue_date ?? this.today();
+        await this.addPaymentRecord({ document_id: inv.id, amount_cents: amount, method: 'offset', reference: cn.number, date });
+        await this.addPaymentRecord({ document_id: cn.id, amount_cents: amount, method: 'offset', reference: inv.number, date });
+        await this.recalcPaid(cn.id);
+        inv = await this.recalcPaid(inv.id);
+        await this.log(actor, 'invoice.offset', 'invoice', inv.id, `${formatMoney(amount, inv.currency)} offset against ${cn.number}`);
+      }
+      return inv;
+    });
+  }
+
+  /** Settle every open correction invoice of an order (`shop:<order>:<record>`) against its open correction credits. */
+  async offsetOrderCorrections(orderId: string, creditRefPrefix: string, actor: string): Promise<void> {
+    const open = (await this.listDocuments({ type: 'invoice' }))
+      .filter((d) => d.external_ref?.startsWith(`shop:${orderId}:`) && (d.status === 'open' || d.status === 'partially_paid'));
+    for (const d of open) await this.offsetCorrections(d.id, creditRefPrefix, actor);
+  }
+
+  private async completeInboundCredit(cn: FinanceDocument, i: Record<string, unknown>, actor: string): Promise<FinanceDocument> {
+    let final = cn;
+    if (final.status === 'draft') final = await this.finalize(final.id, actor);
+    if (i.refunded && final.status === 'open' && final.paid_cents === 0) final = await this.payInbound(final, asObj(i.refunded), actor);
+    return final;
   }
 
   /* ----------------------------- mirrored documents ----------------------------- */
@@ -2087,6 +2304,14 @@ function withLockedLog<T>(fn: () => Promise<T>): Promise<T> {
   logChain = run.catch(() => undefined);
   return run;
 }
+
+/** A finalized document whose archived file is missing, or fails its checksum. */
+function archiveGone(d: FinanceDocument, what: 'PDF' | 'XML'): FinanceError {
+  console.error(`[ecws-billing] the archived ${what} of ${d.number ?? d.id} is missing or altered on disk; refusing to serve a re-rendered copy`);
+  return new FinanceError(`The archived ${what} of ${d.number ?? d.id} is missing or was altered on disk. Restore the finance archive from the backup (Settings → Datensicherheit → Integrität prüfen); a re-rendered copy is not the original.`, 409);
+}
+
+const ACQUISITION_NOTE = 'Innergemeinschaftlicher Erwerb (Kategorie K): wird in der UStVA noch nicht erklärt (Kz 89/93 und 61) — mit dem Steuerberater buchen.';
 
 function pickDefined<T extends object>(o: T): Partial<T> {
   return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== '')) as Partial<T>;

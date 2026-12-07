@@ -86,10 +86,7 @@ export function parseXml(input: string): XmlNode {
     const m = body.match(/^([^\s/>]+)/);
     if (!m) throw new Error('Malformed tag.');
     const node: XmlNode = { name: local(m[1]), attrs: {}, children: [], text: '' };
-    const attrRe = /([^\s=]+)\s*=\s*("([^"]*)"|'([^']*)')/g;
-    let a: RegExpExecArray | null;
-    const rest = body.slice(m[1].length);
-    while ((a = attrRe.exec(rest))) node.attrs[local(a[1])] = decode(a[3] ?? a[4] ?? '');
+    readAttrs(body.slice(m[1].length), node.attrs);
     stack[stack.length - 1].children.push(node);
     if (!selfClosing) stack.push(node);
     if (stack.length > 200) throw new Error('XML nesting is too deep.');
@@ -98,6 +95,35 @@ export function parseXml(input: string): XmlNode {
   const doc = root.children[0];
   if (!doc) throw new Error('Empty XML document.');
   return doc;
+}
+
+/**
+ * Attributes of one start tag, in ONE forward pass. A global regex such as
+ * /([^\s=]+)\s*=…/g re-scans the rest of the tag from every start position
+ * when it finds no `=`: a single 80 000-character tag took ten seconds, and an
+ * uploaded e-invoice may be 15 MB. Anything that is not `name = "value"` is
+ * skipped character by character, so the cost is linear in the tag length.
+ */
+function readAttrs(s: string, into: Record<string, string>): void {
+  const n = s.length;
+  const isSpace = (c: string) => c === ' ' || c === '\t' || c === '\n' || c === '\r';
+  let i = 0;
+  while (i < n) {
+    while (i < n && isSpace(s[i])) i++;
+    const start = i;
+    while (i < n && !isSpace(s[i]) && s[i] !== '=') i++;
+    const name = s.slice(start, i);
+    while (i < n && isSpace(s[i])) i++;
+    if (s[i] !== '=') { if (i === start) i++; continue; }
+    i++;
+    while (i < n && isSpace(s[i])) i++;
+    const q = s[i];
+    if (q !== '"' && q !== "'") continue;
+    const end = s.indexOf(q, i + 1);
+    if (end === -1) break;
+    if (name) into[local(name)] = decode(s.slice(i + 1, end));
+    i = end + 1;
+  }
 }
 
 function findTagEnd(s: string, from: number): number {

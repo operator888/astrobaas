@@ -61,7 +61,10 @@ export type {
   ProductDownload,
   DownloadEntitlement,
   DownloadLogEntry,
+  DownloadLogRow,
+  DownloadOutcome,
 } from './models';
+export type { DownloadLogQuery, DownloadLogPage } from './download-log-query';
 
 // ---- Storage contract ----
 export type { Storage } from './storage';

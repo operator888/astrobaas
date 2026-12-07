@@ -206,6 +206,9 @@ const statusColor: Record<string, string> = {
     <div class="mb-8">
       <h1 class="text-3xl font-bold text-gray-900">{t('admin.orders.title')}</h1>
       <p class="text-gray-600 mt-2">{t('admin.orders.subtitle')}</p>
+      {downloadableIds.size > 0 && (
+        <p class="mt-2 text-sm"><a class="text-blue-700 underline" href="/admin/orders/downloads">{t('admin.downloads.reportLink')}</a></p>
+      )}
     </div>
 
     <div class="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
@@ -273,7 +276,7 @@ const statusColor: Record<string, string> = {
       ) : (
         <ul class="divide-y divide-gray-200">
           {orders.map((o) => (
-            <li class="p-6">
+            <li class="p-6 scroll-mt-20" id={`order-${o.id}`}>
               <div class="flex items-start justify-between gap-4 flex-wrap">
                 <div class="min-w-0">
                   <div class="flex items-center gap-3 flex-wrap">
@@ -595,29 +598,40 @@ const statusColor: Record<string, string> = {
                               </div>
                               <p class="mt-1 text-gray-500">
                                 {e.files.map((f, i) => `${f.name} (${fileDownloadCount(e, i)}${e.download_limit === null ? '' : `/${e.download_limit}`})`).join(' · ')}
-                              </p>
-                              <details class="mt-1">
-                                <summary class="cursor-pointer text-gray-600">{t('admin.orders.downloadsLogTitle')} ({e.log?.length ?? 0})</summary>
-                                {(e.log?.length ?? 0) === 0 ? (
-                                  <p class="mt-1 text-gray-500">{t('admin.orders.downloadsLogEmpty')}</p>
-                                ) : (
-                                  <table class="mt-1 w-full">
-                                    <tbody>
-                                      {(e.log ?? []).slice().reverse().map((entry) => (
-                                        <tr class="border-t border-gray-100">
-                                          <td class="py-0.5 pr-2 tabular-nums">{new Date(entry.at).toLocaleString(adminLocale)}</td>
-                                          <td class="py-0.5 pr-2">{entry.file}</td>
-                                          <td class="py-0.5 font-mono text-gray-500">{entry.ip ?? '—'}</td>
-                                        </tr>
-                                      ))}
-                                    </tbody>
-                                  </table>
+                                {e.last_download_at && (
+                                  <span> · {t('admin.downloads.lastDownload', { date: new Date(e.last_download_at).toLocaleString(adminLocale) })}</span>
                                 )}
-                              </details>
+                              </p>
+                              {canWrite && (e.expires_at || e.download_limit !== null) && (
+                                <button type="button" class="dl-action mt-1 px-2 py-0.5 rounded border border-gray-300 hover:bg-gray-50"
+                                  data-action="extend" data-entitlement={e.id}
+                                  data-has-expiry={e.expires_at ? '1' : ''} data-has-limit={e.download_limit !== null ? '1' : ''}>{t('admin.downloads.extend')}</button>
+                              )}
                             </li>
                           );
                         })}
                       </ul>
+                      {(o.entitlements?.length ?? 0) > 0 && (
+                        <div class="mt-2 flex flex-wrap items-center gap-2">
+                          {canWrite && (
+                            <button type="button" class="dl-action px-2 py-0.5 rounded border border-blue-300 text-blue-700 hover:bg-blue-50"
+                              data-action="resend">{t('admin.downloads.resend')}</button>
+                          )}
+                          <a class="text-blue-700 underline" href={`/admin/orders/downloads?order=${encodeURIComponent(o.id)}`}>{t('admin.downloads.historyAll')}</a>
+                        </div>
+                      )}
+                      {/* The history comes from the download log (its own
+                          collection), fetched when opened: the log is
+                          unbounded, so it is not rendered for every order on
+                          this list. Built with textContent — a User-Agent is
+                          text anyone can type. */}
+                      {(o.entitlements?.length ?? 0) > 0 && (
+                        <details class="dl-history mt-2" data-order={o.id}>
+                          <summary class="cursor-pointer text-gray-600">{t('admin.downloads.history')}</summary>
+                          <p class="dl-history-status mt-1 text-gray-500"></p>
+                          <table class="dl-history-table mt-1 w-full hidden"><tbody></tbody></table>
+                        </details>
+                      )}
                     </section>
                   )}
                 </div>
@@ -692,15 +706,73 @@ const statusColor: Record<string, string> = {
     const action = btn.dataset.action;
     if (action === 'revoke' && !confirm(window.t('admin.orders.downloadsRevokeConfirm'))) return;
     if (action === 'reset' && !confirm(window.t('admin.orders.downloadsResetConfirm'))) return;
+    if (action === 'resend' && !confirm(window.t('admin.downloads.resendConfirm'))) return;
+    const extra = {};
+    if (action === 'extend') {
+      // Only what the entitlement has: a never-expiring one has no days to
+      // add, an unlimited one no downloads.
+      const ask = (key) => {
+        const v = prompt(window.t(key), '');
+        if (v === null) return null;
+        return v.trim() === '' ? undefined : Number(v.trim());
+      };
+      if (btn.dataset.hasExpiry) { const d = ask('admin.downloads.extendDaysPrompt'); if (d === null) return; if (d !== undefined) extra.days = d; }
+      if (btn.dataset.hasLimit) { const n = ask('admin.downloads.extendDownloadsPrompt'); if (n === null) return; if (n !== undefined) extra.downloads = n; }
+      if (extra.days === undefined && extra.downloads === undefined) return;
+    }
     btn.disabled = true;
     const res = await api.post(`/api/orders/${encodeURIComponent(box.dataset.order)}/downloads`,
-      { action, ...(btn.dataset.entitlement ? { entitlement_id: btn.dataset.entitlement } : {}) });
-    if (res.ok) location.reload();
+      { action, ...(btn.dataset.entitlement ? { entitlement_id: btn.dataset.entitlement } : {}), ...extra });
+    if (res.ok && action === 'resend') {
+      btn.textContent = window.t('admin.downloads.resendSent');
+    } else if (res.ok) location.reload();
     else {
       alert(res.error || window.t('admin.orders.downloadsFailed'));
       btn.disabled = false;
     }
   });
+
+  // The download history of one order, fetched the first time it is opened.
+  // Every cell is textContent: a User-Agent is text anyone can type.
+  const OUTCOME_KEYS = {
+    success: 'admin.downloads.outcomeSuccess', expired: 'admin.downloads.outcomeExpired',
+    limit_reached: 'admin.downloads.outcomeLimitReached', revoked: 'admin.downloads.outcomeRevoked',
+    not_found: 'admin.downloads.outcomeNotFound', not_available: 'admin.downloads.outcomeNotAvailable',
+    file_missing: 'admin.downloads.outcomeFileMissing', busy: 'admin.downloads.outcomeBusy',
+  };
+  document.addEventListener('toggle', async (e) => {
+    const box = e.target;
+    if (!(box instanceof HTMLDetailsElement) || !box.classList.contains('dl-history') || !box.open || box.dataset.loaded) return;
+    box.dataset.loaded = '1';
+    const status = box.querySelector('.dl-history-status');
+    const table = box.querySelector('.dl-history-table');
+    status.textContent = window.t('admin.downloads.historyLoading');
+    const res = await api.get(`/api/orders/${encodeURIComponent(box.dataset.order)}/downloads?log_limit=200`);
+    if (!res.ok) { status.textContent = window.t('admin.downloads.historyFailed'); delete box.dataset.loaded; return; }
+    const rows = res.data?.log ?? [];
+    if (!rows.length) { status.textContent = window.t('admin.downloads.historyEmpty'); return; }
+    status.textContent = '';
+    const body = table.querySelector('tbody');
+    for (const r of rows) {
+      const tr = document.createElement('tr');
+      tr.className = 'border-t border-gray-100';
+      const cell = (text, cls = '') => {
+        const td = document.createElement('td');
+        td.className = `py-0.5 pr-2 align-top ${cls}`;
+        td.textContent = text;
+        tr.appendChild(td);
+      };
+      cell(new Date(r.at).toLocaleString(), 'tabular-nums whitespace-nowrap');
+      cell(r.file ?? '—');
+      cell(window.t(OUTCOME_KEYS[r.outcome] ?? r.outcome) + (r.delivery === 'redirect' ? ` (${window.t('admin.downloads.redirected')})` : ''),
+        r.outcome === 'success' ? 'text-green-800' : 'text-red-700');
+      cell(typeof r.bytes === 'number' ? r.bytes.toLocaleString() : '—', 'tabular-nums');
+      cell(r.ip ?? '—', 'font-mono text-gray-500');
+      cell(r.ua ?? '—', 'text-gray-500 break-all');
+      body.appendChild(tr);
+    }
+    table.classList.remove('hidden');
+  }, true);
 
   // Refunds move money out of the business, so the flow is deliberately
   // deliberate: the operator types the amount, sees exactly what will be sent

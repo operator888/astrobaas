@@ -12,12 +12,14 @@
  * of each rebuilding it from the order slightly differently, and so a shop
  * with no issuer still has a correct VAT breakdown per order.
  *
- * It is NOT an invoice. Owner decision, 2026-09-04 (see `Address.tax_id` in
- * core/models.ts): AstroBaaS is not a fiscal device and will not become one.
- * So core never numbers a record as a document — the only document number a
- * record carries is the one an issuer returned — and the optional internal
- * reference below is the shop's own bookkeeping counter, labelled as such
- * wherever it appears.
+ * AstroBaaS is not a fiscal device and will not become one (owner decision,
+ * 2026-09-04, see `Address.tax_id`): core never reports to a tax authority.
+ * What a record's document NUMBER is was decided again on 2026-10-26 (owner:
+ * "fully implement invoicing"): when an issuer claims a record, the issuer's
+ * number is the number; when none does, core numbers it from its own gapless
+ * series (`invoice-numbering.ts`), unless the shop switched core numbering off
+ * (`invoice_numbering: 'off'`), in which case the record stays a non-fiscal
+ * record with no number, as before.
  *
  * ## Why the VAT analysis is possible now
  *
@@ -32,6 +34,7 @@ import type {
   Address, CreditMemoRecord, InvoiceDocument, InvoiceLineTaxTreatment, InvoiceParty, InvoiceRecord,
   InvoiceRecordLine, InvoiceVatRow, Order, OrderLineBreakdown,
 } from '../../core/models';
+import { validateNumberingSetting, dueDateOf, type NumberingMode, type NumberSeries } from './invoice-numbering';
 
 /* ---------------------------------------------------------------- settings -- */
 
@@ -40,8 +43,9 @@ export const INVOICE_SETTING_KEYS = {
   /** 'paid' | 'shipped' | 'manual' — when a record is created by itself. */
   recordOn: 'invoice_record_on',
   /**
-   * Optional. The shop's own sequential reference, e.g. `REF-{year}-{n}`.
-   * Empty = off. Only used while no issuer is configured.
+   * LEGACY (read only by migration 17, which turns it into core numbering).
+   * The shop's own sequential reference, e.g. `REF-{year}-{n}`. Still
+   * validated, so an old client saving it gets an answer, but nothing reads it.
    */
   referenceFormat: 'invoice_internal_reference_format',
   /** Which issuer plugin issues records, when more than one is active. */
@@ -51,15 +55,13 @@ export const INVOICE_SETTING_KEYS = {
 export const INVOICE_RECORD_TRIGGERS = ['paid', 'shipped', 'manual'] as const;
 export type InvoiceRecordTrigger = (typeof INVOICE_RECORD_TRIGGERS)[number];
 
-/** The sequence the internal reference counts on (`Storage.nextSequence`). */
+/** The sequence the LEGACY internal reference counted on (read by migration 17). */
 export const INTERNAL_REFERENCE_SEQUENCE = 'invoice_internal_reference';
 
 export const MAX_REFERENCE_FORMAT_LENGTH = 40;
 
 export interface InvoiceSettings {
   recordOn: InvoiceRecordTrigger;
-  /** Null when the shop has not switched an internal reference on. */
-  referenceFormat: string | null;
   /** Null = no explicit choice. */
   issuerId: string | null;
 }
@@ -108,23 +110,33 @@ export function validateInvoiceSetting(key: string, value: unknown): string | nu
     if (empty) return null;
     return isIssuerId(value) ? null : 'must be an issuer id (lower-case letters, digits and -)';
   }
-  return undefined;
+  // Numbering and the PDF template (invoice-numbering.ts).
+  return validateNumberingSetting(key, value);
 }
 
 /**
  * The settings, as every reader must see them. Junk reads as the default:
- * `paid`, no internal reference, no explicit issuer.
+ * `paid`, no explicit issuer. Numbering and the template: `resolveNumbering`
+ * and `resolveTemplate` in invoice-numbering.ts.
  */
 export function resolveInvoiceSettings(map: Record<string, unknown>): InvoiceSettings {
   const on = map[INVOICE_SETTING_KEYS.recordOn];
-  const fmt = map[INVOICE_SETTING_KEYS.referenceFormat];
   const iss = map[INVOICE_SETTING_KEYS.issuer];
   return {
     recordOn: typeof on === 'string' && (INVOICE_RECORD_TRIGGERS as readonly string[]).includes(on)
       ? (on as InvoiceRecordTrigger) : 'paid',
-    referenceFormat: typeof fmt === 'string' && fmt.trim() && referenceFormatProblem(fmt) === null ? fmt.trim() : null,
     issuerId: isIssuerId(iss) ? iss : null,
   };
+}
+
+/**
+ * Has the order's money arrived? `refunded` counts (it was paid, then given
+ * back — which is a credit memo, not an unpaid invoice), and so does
+ * `completed`, which is how a bank-transfer or cash-on-delivery order records
+ * that it was settled.
+ */
+export function orderIsPaid(order: Pick<Order, 'payment_status' | 'status'>): boolean {
+  return order.payment_status === 'paid' || order.payment_status === 'refunded' || order.status === 'completed';
 }
 
 /** `REF-{year}-{n}` with n = 7 → `REF-2026-7`. */
@@ -197,7 +209,10 @@ export function supersededInvoiceIds(docs: readonly InvoiceDocument[]): Set<stri
  * refunded sale is a sale and its refund, and a second record there would
  * re-invoice money that went back.
  */
-export function canCreateInvoice(docs: readonly InvoiceDocument[]): boolean {
+export function canCreateInvoice(docs: readonly InvoiceDocument[], order?: Order): boolean {
+  if (invoicesOf(docs).some((d) => d.status === 'draft')) return false;
+  // With the order: anything left to bill (partial invoicing).
+  if (order) return remainingToInvoice(order, docs).any;
   if (activeInvoice(docs)) return false;
   const gone = supersededInvoiceIds(docs);
   return invoicesOf(docs).every((d) => d.status === 'cancelled' || gone.has(d.id));
@@ -373,6 +388,7 @@ export function chargedLines(order: Order): { lines: InvoiceRecordLine[]; comple
         kind: 'goods',
         description: options ? `${b.name} (${options})` : String(b.name ?? item?.name ?? ''),
         qty: Number(b.qty) || 0,
+        order_line: i,
         ...(b.product_id ? { product_id: String(b.product_id) } : item?.product_id ? { product_id: item.product_id } : {}),
         ...(item?.variant_id ? { variant_id: item.variant_id } : {}),
         net_cents: Math.round(Number(b.net_cents) || 0),
@@ -384,18 +400,19 @@ export function chargedLines(order: Order): { lines: InvoiceRecordLine[]; comple
     });
   } else {
     // No breakdown: the lines as sold, with no rate claimed.
-    for (const item of items) {
+    items.forEach((item, i) => {
       lines.push(line({
         kind: 'goods',
         description: String(item.name ?? ''),
         qty: Number(item.qty) || 0,
+        order_line: i,
         ...(item.product_id ? { product_id: item.product_id } : {}),
         ...(item.variant_id ? { variant_id: item.variant_id } : {}),
         net_cents: Math.round(Number(item.total_cents) || 0),
         tax_rate_bp: 0,
         tax_cents: 0,
       }));
-    }
+    });
   }
 
   const shipping = Math.round(Number(order.shipping_cents) || 0);
@@ -468,12 +485,23 @@ export interface BuildInvoiceInput {
   trigger: InvoiceRecord['trigger'];
   status: 'draft' | 'final';
   now: string;
+  /**
+   * The lines this record bills, from `selectInvoiceLines` (partial
+   * invoicing). Absent = the whole order.
+   */
+  lines?: InvoiceRecordLine[];
+  /** Days to the due date, stamped on a final record. Default 14. */
+  dueDays?: number;
+  /** The shop's timezone; the due date counts from the document's day there. Default UTC. */
+  timeZone?: string;
 }
 
 /** A new invoice record. Pure: everything it needs is passed in. */
 export function buildInvoiceRecord(input: BuildInvoiceInput): InvoiceRecord {
   const { order, now } = input;
-  const { lines, complete } = chargedLines(order);
+  const charged = chargedLines(order);
+  const complete = charged.complete;
+  const lines = input.lines ?? charged.lines;
   const hasRates = Array.isArray(order.line_totals) && order.line_totals.length > 0;
   const record: InvoiceRecord = {
     id: input.id,
@@ -482,7 +510,8 @@ export function buildInvoiceRecord(input: BuildInvoiceInput): InvoiceRecord {
     status: input.status,
     trigger: input.trigger,
     created_at: now,
-    ...(input.status === 'final' ? { finalised_at: now } : {}),
+    ...(input.status === 'final' ? { finalised_at: now, due_at: dueDateOf(now, input.dueDays ?? 14, input.timeZone) } : {}),
+    ...(input.status === 'final' && orderIsPaid(order) ? { paid_at: now } : {}),
     currency: String(order.currency ?? ''),
     prices_include_tax: order.prices_include_tax === true,
     seller: input.seller,
@@ -499,6 +528,200 @@ export function buildInvoiceRecord(input: BuildInvoiceInput): InvoiceRecord {
   const external = String(order.external_receipt_no ?? '').trim();
   if (external) record.issued_externally = { at: now, actor: 'order', number: external.slice(0, 100) };
   return record;
+}
+
+/* ---------------------------------------------------- partial invoicing -- */
+
+/** One order line to bill, and how many of it. `line` indexes `Order.line_totals` (or `items`). */
+export interface LineSelection {
+  line: number;
+  qty: number;
+}
+
+/** What a person asked a new invoice to bill. Absent fields: everything not yet billed. */
+export interface InvoiceSelection {
+  lines?: LineSelection[];
+  /** Bill the delivery charge on this invoice. Default: yes, when `lines` is absent. */
+  shipping?: boolean;
+}
+
+/**
+ * The invoices that BILL part of the order: drafts and final ones, not
+ * cancelled drafts and not records a staff correction credited away. A record
+ * its REFUNDS credited still bills its lines (the sale happened; the refund is
+ * its credit memo), so those lines are never invoiced twice.
+ */
+export function billingInvoices(docs: readonly InvoiceDocument[]): InvoiceRecord[] {
+  const gone = supersededInvoiceIds(docs);
+  return invoicesOf(docs).filter((d) => d.status !== 'cancelled' && !gone.has(d.id));
+}
+
+interface Billed {
+  /** A record from before partial invoicing (no `order_line`) bills the whole order. */
+  whole: boolean;
+  lines: Map<number, { qty: number; net: number; tax: number }>;
+  shipping: boolean;
+}
+
+function billedBy(invoices: readonly InvoiceRecord[]): Billed {
+  const out: Billed = { whole: false, lines: new Map(), shipping: false };
+  for (const inv of invoices) {
+    const goods = inv.lines.filter((l) => l.kind === 'goods');
+    if (inv.lines.length === 0 || goods.some((l) => typeof l.order_line !== 'number')) {
+      out.whole = true;
+      continue;
+    }
+    for (const l of goods) {
+      const k = l.order_line as number;
+      const b = out.lines.get(k) ?? { qty: 0, net: 0, tax: 0 };
+      b.qty += Number(l.qty) || 0;
+      b.net += l.net_cents;
+      b.tax += l.tax_cents;
+      out.lines.set(k, b);
+    }
+    if (inv.lines.some((l) => l.kind === 'shipping')) out.shipping = true;
+  }
+  return out;
+}
+
+export interface RemainingLine {
+  line: number;
+  description: string;
+  qty: number;
+  net_cents: number;
+  tax_cents: number;
+}
+
+/**
+ * What of the order no invoice bills yet: per order line the quantity and the
+ * money left, and whether the delivery charge is. `exclude` leaves one record
+ * out of the count (a draft being re-frozen at finalisation).
+ */
+export function remainingToInvoice(
+  order: Order, docs: readonly InvoiceDocument[], exclude?: string,
+): { lines: RemainingLine[]; shipping: boolean; any: boolean } {
+  const billed = billedBy(billingInvoices(docs).filter((d) => d.id !== exclude));
+  if (billed.whole) return { lines: [], shipping: false, any: false };
+  const full = chargedLines(order).lines;
+  const lines: RemainingLine[] = [];
+  let shipping = false;
+  for (const l of full) {
+    if (l.kind === 'shipping') {
+      if (!billed.shipping) shipping = true;
+      continue;
+    }
+    const k = l.order_line as number;
+    const b = billed.lines.get(k) ?? { qty: 0, net: 0, tax: 0 };
+    const qty = (Number(l.qty) || 0) - b.qty;
+    if (qty > 0) lines.push({ line: k, description: l.description, qty, net_cents: l.net_cents - b.net, tax_cents: l.tax_cents - b.tax });
+  }
+  return { lines, shipping, any: lines.length > 0 || shipping };
+}
+
+/**
+ * The lines of a new (partial) invoice, or why there are none.
+ *
+ * Each order line is billed by quantity. Its money is its share of the line:
+ * `round(line × qty / line qty)`, and the LAST part of a line takes exactly
+ * what is left of it — so however an order is split, its invoices add up to
+ * what was charged, to the cent, net and VAT alike. The delivery charge is
+ * billed whole, once.
+ */
+export function selectInvoiceLines(
+  order: Order, docs: readonly InvoiceDocument[], selection: InvoiceSelection = {}, exclude?: string,
+): { ok: true; lines: InvoiceRecordLine[] } | { ok: false; problem: string } {
+  const full = chargedLines(order).lines;
+  const left = remainingToInvoice(order, docs, exclude);
+  const wanted: LineSelection[] = selection.lines ?? left.lines.map((l) => ({ line: l.line, qty: l.qty }));
+  const withShipping = selection.shipping ?? selection.lines === undefined;
+  const seen = new Set<number>();
+  const out: InvoiceRecordLine[] = [];
+  for (const w of wanted) {
+    if (!w || !Number.isInteger(w.line) || !Number.isInteger(w.qty) || w.qty < 1) return { ok: false, problem: 'Each line needs a line index and a whole quantity of at least 1' };
+    if (seen.has(w.line)) return { ok: false, problem: `Line ${w.line} is listed twice` };
+    seen.add(w.line);
+    const l = full.find((x) => x.kind === 'goods' && x.order_line === w.line);
+    const r = left.lines.find((x) => x.line === w.line);
+    if (!l) return { ok: false, problem: `The order has no line ${w.line}` };
+    if (!r || w.qty > r.qty) return { ok: false, problem: `Only ${r?.qty ?? 0} of line ${w.line} is left to invoice` };
+    const total = Number(l.qty) || 0;
+    let net: number;
+    let tax: number;
+    if (w.qty === r.qty) {
+      net = r.net_cents;
+      tax = r.tax_cents;
+    } else {
+      net = Math.min(Math.round((l.net_cents * w.qty) / total), r.net_cents);
+      tax = Math.min(Math.round((l.tax_cents * w.qty) / total), r.tax_cents);
+    }
+    out.push({ ...l, qty: w.qty, net_cents: net, tax_cents: tax, total_cents: net + tax });
+  }
+  out.sort((a, b) => (a.order_line as number) - (b.order_line as number));
+  if (withShipping) {
+    if (!left.shipping) {
+      if (selection.shipping === true) return { ok: false, problem: 'The delivery charge is already invoiced' };
+    } else {
+      const ship = full.find((l) => l.kind === 'shipping');
+      if (ship) out.push(ship);
+    }
+  }
+  if (out.length === 0) return { ok: false, problem: 'Nothing on this order is left to invoice' };
+  return { ok: true, lines: out };
+}
+
+/** The selection a draft was made with, so finalising re-freezes the same part. */
+export function selectionOf(draft: InvoiceRecord): InvoiceSelection | undefined {
+  const goods = draft.lines.filter((l) => l.kind === 'goods');
+  if (draft.lines.length === 0 || goods.some((l) => typeof l.order_line !== 'number')) return undefined;
+  return {
+    lines: goods.map((l) => ({ line: l.order_line as number, qty: Number(l.qty) || 0 })),
+    shipping: draft.lines.some((l) => l.kind === 'shipping'),
+  };
+}
+
+/* ------------------------------------------------------------ numbering -- */
+
+export const seriesOf = (d: Pick<InvoiceDocument, 'kind'>): NumberSeries => (d.kind === 'invoice' ? 'invoice' : 'credit_memo');
+
+/**
+ * Does this record take a CORE number? Only when, at this moment:
+ *  - core numbering is on;
+ *  - it is final and has no number (core's, an issuer's, or a legacy
+ *    internal reference), and was not issued elsewhere;
+ *  - no issuer claims it: either every issuer declined it, or none is
+ *    active (`noIssuer`) — and, for a credit memo, its sale was not
+ *    numbered by an issuer (a credit is numbered where its sale was).
+ *
+ * Asked only of records a write is making final (or declined) right now, so
+ * a record finalised before core numbering existed is never numbered later.
+ */
+export function wantsCoreNumber(
+  d: InvoiceDocument, docs: readonly InvoiceDocument[], ctx: { mode: NumberingMode; noIssuer: boolean },
+): boolean {
+  if (ctx.mode !== 'core') return false;
+  if (d.status !== 'final' || d.number || d.internal_reference || d.issued_externally) return false;
+  if (d.issuer) return d.issuer.status === 'declined';
+  if (!ctx.noIssuer) return false;
+  if (d.kind === 'credit_memo') {
+    const inv = invoicesOf(docs).find((i) => i.id === d.invoice_record_id);
+    if (inv && ((inv.number_source && inv.number_source !== 'core') || inv.issuer?.status === 'issued')) return false;
+  }
+  return true;
+}
+
+/**
+ * The records in `next` that this write turns into ones wanting a core
+ * number: new, newly final, or newly declined by every issuer.
+ */
+export function newlyNumberable(
+  before: readonly InvoiceDocument[], next: readonly InvoiceDocument[], ctx: { mode: NumberingMode; noIssuer: boolean },
+): InvoiceDocument[] {
+  return next.filter((d) => {
+    if (!wantsCoreNumber(d, next, ctx)) return false;
+    const b = before.find((x) => x.id === d.id);
+    if (!b || b.status !== 'final') return true;
+    return d.issuer?.status === 'declined' && b.issuer?.status !== 'declined';
+  });
 }
 
 /* ------------------------------------------------------- the credit memo -- */
@@ -634,6 +857,28 @@ export function documentState(d: InvoiceDocument): InvoiceDocumentState {
   return 'final';
 }
 
+/**
+ * The document's LIFECYCLE, as the invoices list, its filter and the API's
+ * `invoice_status` show it: draft → issued → paid, or cancelled; `failed`
+ * when making its document (the PDF archive) failed and nobody has retried.
+ *
+ * Stored `status` stays `draft | final | cancelled` (issuers depend on
+ * `final`); this is derived on read, so it can never disagree with the
+ * record. A final invoice is `cancelled` when a staff correction credited it
+ * in full (its storno credit memo); it keeps its number.
+ */
+export type InvoiceLifecycle = 'draft' | 'issued' | 'paid' | 'cancelled' | 'failed';
+export const INVOICE_LIFECYCLES: readonly InvoiceLifecycle[] = ['draft', 'issued', 'paid', 'cancelled', 'failed'];
+
+export function invoiceLifecycle(d: InvoiceDocument, docs: readonly InvoiceDocument[]): InvoiceLifecycle {
+  if (d.status === 'draft') return 'draft';
+  if (d.status === 'cancelled') return 'cancelled';
+  if (d.kind === 'invoice' && supersededInvoiceIds(docs).has(d.id)) return 'cancelled';
+  if (d.archive_error && !d.archive) return 'failed';
+  if (d.kind === 'invoice' && d.paid_at) return 'paid';
+  return 'issued';
+}
+
 /* ------------------------------------------------------- issue retries -- */
 
 /** An `issuing` claim older than this may be retried (a crash mid-call). */
@@ -699,10 +944,31 @@ export function issueRetryDue(d: InvoiceDocument, nowMs: number): boolean {
 }
 
 /**
- * Does the PDF of this record stand as a tax document? Only when an issuer
- * issued it — then it carries the issuer's number and identifiers. Every
- * other state prints the "not a tax document" line and no document number.
+ * Does the PDF of this record stand as a document? When an issuer issued it
+ * (its number and identifiers), or when core numbered it. Every other state —
+ * a draft, numbering off, an issue failed or pending, issued elsewhere —
+ * prints the "not a tax document" line and no document number.
  */
 export function isIssuedDocument(d: InvoiceDocument): boolean {
-  return d.status === 'final' && !d.issued_externally && d.issuer?.status === 'issued';
+  if (d.status !== 'final' || d.issued_externally) return false;
+  if (d.issuer?.status === 'issued') return true;
+  return d.number_source === 'core' && !!d.number;
+}
+
+/**
+ * Where the print view sends a record its ISSUER issued with its own PDF: to
+ * the PDF route (which serves the issuer's file), carrying the buyer's receipt
+ * token. `null` = core renders the record itself. A core layout of an
+ * issuer's document would be a second rendering carrying the issuer's number.
+ */
+export function issuerPdfRedirect(d: InvoiceDocument, token: string | null | undefined): string | null {
+  if (d.issuer?.status !== 'issued' || !d.issuer.pdf || d.issued_externally) return null;
+  const q = token ? `?token=${encodeURIComponent(token)}` : '';
+  return `/api/invoice-records/${encodeURIComponent(d.id)}/pdf${q}`;
+}
+
+/** The number to print, whoever gave it: core's, or the issuer's. */
+export function documentNumberOf(d: InvoiceDocument): string | null {
+  if (!isIssuedDocument(d)) return null;
+  return d.number ?? d.issuer?.number ?? null;
 }

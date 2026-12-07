@@ -3986,7 +3986,7 @@ async function main() {
     //    language switcher, whose entire job is to offer the way out. Its
     //    English entry legitimately points at the unprefixed URL, so it is
     //    excised before the check rather than special-cased inside it.
-    const switcherNav = /<nav[^>]+aria-label="Language">[\s\S]*?<\/nav>/.exec(deBlog);
+    const switcherNav = /<nav[^>]+aria-label="Language"[^>]*>[\s\S]*?<\/nav>/.exec(deBlog);
     const deChrome = switcherNav
       ? deBlog.slice(0, switcherNav.index) + deBlog.slice(switcherNav.index + switcherNav[0].length)
       : deBlog;
@@ -7616,6 +7616,28 @@ async function main() {
             if (screen.status === 200 && screenHtml.includes('invoice-records') && screenHtml.includes(`/api/invoice-records/${encodeURIComponent(invs[0]?.id ?? 'x')}/pdf`)) {
               ok('...the Orders screen shows the record and its PDF link');
             } else fail('invoice records screen', `status=${screen.status}`);
+
+            // The invoices list, its CSV and the print view, on this driver.
+            const rid = encodeURIComponent(invs[0]?.id ?? 'x');
+            const num = invs[0]?.number ?? '';
+            const listRes = await fetch(`${BASE}/api/admin/invoices?q=${encodeURIComponent(num || 'x')}`, { headers: { Cookie: sessionCookie } });
+            const listJson = await listRes.json().catch(() => null);
+            if (listRes.status === 200 && num && (listJson?.data?.invoices ?? []).some((r) => r.id === invs[0]?.id && r.number === num)) {
+              ok('invoices list: the record is found by its core number');
+            } else fail('invoices list', `status=${listRes.status} number=${num}`);
+            const csvRes = await fetch(`${BASE}/api/admin/invoices?format=csv`, { headers: { Cookie: sessionCookie } });
+            const csvText = await csvRes.text();
+            if (csvRes.status === 200 && (csvRes.headers.get('content-type') ?? '').includes('text/csv') && csvText.includes(num)) ok('...exports as CSV');
+            else fail('invoices csv', `status=${csvRes.status}`);
+            const anonInvoices = await fetch(`${BASE}/api/admin/invoices`);
+            if (anonInvoices.status >= 401 && anonInvoices.status <= 404) ok('...and is not public');
+            else fail('invoices list public', `status=${anonInvoices.status}`);
+            const printStaff = await fetch(`${BASE}/invoices/${rid}/print?format=thermal`, { headers: { Cookie: sessionCookie } });
+            const printHtml = await printStaff.text();
+            const printAnon = await fetch(`${BASE}/invoices/${rid}/print`);
+            if (printStaff.status === 200 && printHtml.includes('thermal') && printHtml.includes(num) && printAnon.status === 404) {
+              ok('print view: staff see it (80 mm), a stranger gets 404');
+            } else fail('invoice print view', `${printStaff.status}/${printAnon.status}`);
           }
         }
       }
@@ -7681,6 +7703,35 @@ async function main() {
         const afterCancelJ = await afterCancel.json().catch(() => null);
         if (afterCancel.status === 403 && afterCancelJ?.error?.reason === 'downloads.revoked') ok('downloads: cancelling the order revokes the link');
         else fail('downloads revoke', `${afterCancel.status} ${JSON.stringify(afterCancelJ?.error)}`);
+
+        // The download log, through the real middleware: every attempt with a
+        // signed link is a row (success, limit_reached, revoked — the HEAD is
+        // not), with the address and browser requestClient(locals) resolved.
+        await fetch(`${BASE}${linkPath}`, { redirect: 'manual', headers: { 'User-Agent': 'SmokeAgent/1.0 download-log' } });
+        const hist = (await (await fetch(`${BASE}/api/orders/${dlOrder?.id}/downloads`, { headers: ch })).json().catch(() => null))?.data;
+        const outcomes = (hist?.log ?? []).map((r) => r.outcome);
+        if (JSON.stringify(outcomes) === JSON.stringify(['revoked', 'revoked', 'limit_reached', 'success'])
+          && hist.log[0].ua === 'SmokeAgent/1.0 download-log' && typeof hist.log[0].ip === 'string' && hist.log[3].delivery === 'redirect'
+          && !Array.isArray(hist.entitlements?.[0]?.log)) {
+          ok('download log: every attempt is a row with outcome, address and browser; the order keeps no log');
+        } else fail('download log rows', JSON.stringify(hist?.log)?.slice(0, 300));
+
+        const rep = await (await fetch(`${BASE}/api/orders/downloads?order=${encodeURIComponent(dlOrder?.number ?? '')}`, { headers: ch })).json().catch(() => null);
+        const repCsv = await fetch(`${BASE}/api/orders/downloads?format=csv&order=${encodeURIComponent(dlOrder?.number ?? '')}`, { headers: ch });
+        const repCsvText = await repCsv.text();
+        const repAnon = await fetch(`${BASE}/api/orders/downloads`);
+        const repBad = await fetch(`${BASE}/api/orders/downloads?outcome=nope`, { headers: ch });
+        if (rep?.meta?.total === 4 && rep?.meta?.counts?.revoked === 2 && repCsv.status === 200
+          && /^text\/csv/.test(repCsv.headers.get('content-type') ?? '') && repCsvText.trim().split('\r\n').length === 5
+          && !repCsvText.includes('files.example.com') && repAnon.status === 401 && repBad.status === 400) {
+          ok('download log: the report filters by order, counts by outcome, exports CSV; anonymous 401, a bad filter 400');
+        } else fail('download report', `${JSON.stringify(rep?.meta)} csv=${repCsv.status} anon=${repAnon.status} bad=${repBad.status}`);
+
+        const repPage = await fetch(`${BASE}/admin/orders/downloads?order=${encodeURIComponent(dlOrder?.number ?? '')}`, { headers: { Cookie: sessionCookie } });
+        const repPageHtml = await repPage.text();
+        if (repPage.status === 200 && repPageHtml.includes('id="dl-report"') && repPageHtml.includes('SmokeAgent/1.0 download-log')) {
+          ok('download log: the Downloads report page renders the rows');
+        } else fail('download report page', `status=${repPage.status}`);
       }
 
       // --- "tell me when it's back" ---
@@ -10478,6 +10529,112 @@ async function main() {
       if (resetTpl.ok) ok('...and reverts to the built-in wording');
       else fail('template reset', `status=${resetTpl.status}`);
 
+      // PER-LANGUAGE BODIES (email-templates-i18n). The same rules on every
+      // driver: a Greek body missing a required block is refused, a valid one
+      // is stored per (template, language), previewed through the real
+      // builder, test-sent through deliverEmail, and reset.
+      {
+        const elList = await fetch(`${BASE}/api/email-templates?locale=el`, { headers: ch });
+        const elJson = await elList.json().catch(() => null);
+        const elConf = elJson?.data?.templates?.find((t) => t.id === 'order_confirmation');
+        if (elList.ok && elJson?.data?.locale === 'el' && /παραγγελία/.test(elConf?.defaultSubject ?? '')
+          && /<html lang="el"/.test(elConf?.preview?.html ?? '') && /25,00|89,50/.test(String(elConf?.preview?.text ?? '').replace(/ /g, ' ')))
+          ok('the Greek built-in confirmation is listed, with an el-GR HTML preview');
+        else fail('email templates (el)', `status=${elList.status} ${JSON.stringify(elConf ?? elJson).slice(0, 200)}`);
+
+        const missing = await fetch(`${BASE}/api/email-templates`, {
+          method: 'PUT', headers: ch,
+          body: JSON.stringify({ id: 'order_confirmation', locale: 'el', subject: 'Παραγγελία {{order_number}}', body: 'Ευχαριστούμε {{order_number}}\n\n{{order_totals}}\n\n{{payment_instructions}}' }),
+        });
+        const missingJson = await missing.json().catch(() => null);
+        if (missing.status === 400 && /order_lines/.test(missingJson?.error?.message ?? missingJson?.message ?? ''))
+          ok('a Greek confirmation without {{order_lines}} is refused on save, naming it');
+        else fail('required block (el)', `status=${missing.status} ${JSON.stringify(missingJson).slice(0, 160)}`);
+
+        const elBody = 'Γεια σας {{customer_name}},\n\n{{order_totals}}\n\nΑναλυτικά:\n{{order_lines}}\n\n{{payment_instructions}}\n\nΠαραγγελία {{order_number}}';
+        const saved = await fetch(`${BASE}/api/email-templates`, {
+          method: 'PUT', headers: ch,
+          body: JSON.stringify({ id: 'order_confirmation', locale: 'el', subject: 'Η παραγγελία σας {{order_number}}', body: elBody }),
+        });
+        const savedJson = await saved.json().catch(() => null);
+        if (saved.ok && savedJson?.data?.preview?.subject === 'Η παραγγελία σας A-1042' && /Αναλυτικά:/.test(savedJson?.data?.preview?.text ?? ''))
+          ok('...a valid Greek body saves, per language, and previews through the real builder');
+        else fail('template save (el)', `status=${saved.status} ${JSON.stringify(savedJson?.data ?? savedJson).slice(0, 200)}`);
+
+        const enAfter = await (await fetch(`${BASE}/api/email-templates?locale=en`, { headers: ch })).json().catch(() => null);
+        const enConf = enAfter?.data?.templates?.find((t) => t.id === 'order_confirmation');
+        if (enConf && enConf.customised === false && (enConf.customisedLocales ?? []).includes('el'))
+          ok('...and it is stored for Greek only: English is untouched, and the list says Greek is customised');
+        else fail('per-language storage', JSON.stringify({ customised: enConf?.customised, locales: enConf?.customisedLocales }));
+
+        const draftPreview = await fetch(`${BASE}/api/email-templates/preview`, {
+          method: 'POST', headers: ch,
+          body: JSON.stringify({ id: 'sale_notify', locale: 'el' }),
+        });
+        const draftJson = await draftPreview.json().catch(() => null);
+        if (draftPreview.ok && /νέα παραγγελία/.test(draftJson?.data?.preview?.subject ?? '') && /Επιβεβαιώστε την πληρωμή/.test(draftJson?.data?.preview?.text ?? ''))
+          ok('the owner notice previews in Greek, with its not-paid warning');
+        else fail('preview (sale_notify el)', `status=${draftPreview.status} ${JSON.stringify(draftJson).slice(0, 200)}`);
+
+        const badPreview = await fetch(`${BASE}/api/email-templates/preview`, {
+          method: 'POST', headers: ch,
+          body: JSON.stringify({ id: 'order_confirmation', locale: 'el', subject: 'x\r\nBcc: evil@example.com', body: elBody }),
+        });
+        if (badPreview.status === 400) ok('...a draft with a line break in its subject is refused by the preview too');
+        else fail('preview header injection', `status=${badPreview.status}`);
+
+        const anonPreview = await fetch(`${BASE}/api/email-templates/preview`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: 'order_confirmation' }),
+        });
+        if (anonPreview.status === 401 || anonPreview.status === 403) ok('...and the preview is closed to anonymous callers');
+        else fail('preview open', `status=${anonPreview.status}`);
+
+        const mailBefore = emailReceiver.deliveries.length;
+        const test = await fetch(`${BASE}/api/email-templates/test`, {
+          method: 'POST', headers: ch,
+          body: JSON.stringify({ id: 'order_confirmation', locale: 'el', to: 'template-test@example.com' }),
+        });
+        const testJson = await test.json().catch(() => null);
+        const testMail = await emailReceiver.waitForMatching(
+          (m) => m.to === 'template-test@example.com' && /^\[Δοκιμή\] /.test(m.subject ?? ''), 6000,
+        ).catch(() => null);
+        if (test.ok && testJson?.data?.sent === true && testMail && /Αναλυτικά:/.test(testMail.text ?? '') && /<html lang="el"/.test(testMail.html ?? ''))
+          ok('a test send goes out through the mail path, Greek, with the saved wording and an HTML part');
+        else fail('template test send', `status=${test.status} before=${mailBefore} ${JSON.stringify(testJson).slice(0, 160)} mail=${!!testMail}`);
+
+        const badTo = await fetch(`${BASE}/api/email-templates/test`, {
+          method: 'POST', headers: ch,
+          body: JSON.stringify({ id: 'order_confirmation', locale: 'el', to: 'a@example.com\r\nBcc: evil@example.com' }),
+        });
+        if (badTo.status === 400) ok('...a test recipient with a line break is refused');
+        else fail('test recipient injection', `status=${badTo.status}`);
+        const twoTo = await fetch(`${BASE}/api/email-templates/test`, {
+          method: 'POST', headers: ch,
+          body: JSON.stringify({ id: 'order_confirmation', locale: 'el', to: 'a@example.com, b@example.com <c@example.com>' }),
+        });
+        if (twoTo.status === 400) ok('...and so is anything but one bare address');
+        else fail('test recipient list', `status=${twoTo.status}`);
+
+        const badLocale = await fetch(`${BASE}/api/settings/update`, { method: 'POST', headers: ch, body: JSON.stringify({ email_locale: 'klingon' }) });
+        if (badLocale.status === 400) ok('email_locale: a language this site cannot send in is refused');
+        else fail('email_locale validation', `status=${badLocale.status}`);
+        const goodLocale = await fetch(`${BASE}/api/settings/update`, { method: 'POST', headers: ch, body: JSON.stringify({ email_locale: 'el' }) });
+        const publicSettings = await (await fetch(`${BASE}/api/settings/get`)).json().catch(() => null);
+        const publicBlob = JSON.stringify(publicSettings ?? {});
+        if (goodLocale.ok && !publicBlob.includes('email_locale') && !publicBlob.includes('email_template_'))
+          ok('email_locale saves, and neither it nor a template is in the anonymous settings read');
+        else fail('email_locale public', `status=${goodLocale.status} ${publicBlob.slice(0, 160)}`);
+        const followsLocale = await (await fetch(`${BASE}/api/email-templates`, { headers: ch })).json().catch(() => null);
+        if (followsLocale?.data?.emailLocale === 'el' && followsLocale?.data?.locale === 'el') ok('...and the editor opens in the email language');
+        else fail('email_locale effective', JSON.stringify({ e: followsLocale?.data?.emailLocale, l: followsLocale?.data?.locale }));
+        await fetch(`${BASE}/api/settings/update`, { method: 'POST', headers: ch, body: JSON.stringify({ email_locale: '' }) });
+
+        const elReset = await fetch(`${BASE}/api/email-templates?id=order_confirmation&locale=el`, { method: 'DELETE', headers: ch });
+        const elResetJson = await elReset.json().catch(() => null);
+        if (elReset.ok && /παραγγελία/.test(elResetJson?.data?.subject ?? '')) ok('...and the Greek confirmation resets to its built-in Greek wording');
+        else fail('template reset (el)', `status=${elReset.status} ${JSON.stringify(elResetJson).slice(0, 160)}`);
+      }
+
       // THE POPUP (C-114). /popup.js must 404 while the plugin is inactive —
       // that is what "a plugin an install never asked for costs nothing" means.
       const popupOff = await fetch(`${BASE}/popup.js`);
@@ -10595,6 +10752,21 @@ async function main() {
           const asVictim = setCookies.find((c) => c.startsWith('astrobaas_session='))?.split(';')[0];
           if (wentIn.ok && switchCookie && asVictim) ok('an admin can act as a non-admin');
           else fail('switch start', `status=${wentIn.status} cookies=${setCookies.length}`);
+
+          // Password policy (B1): the impersonated session cannot change the
+          // colleague's password — even with the switch-back cookie DROPPED,
+          // because the marker is signed into the session token itself. If it
+          // could, the reuse check would answer the admin's guesses about the
+          // colleague's old passwords.
+          if (asVictim) {
+            const pw = await fetch(`${BASE}/api/users/update`, {
+              method: 'POST',
+              headers: { Cookie: `${asVictim}; astrobaas_csrf=${csrfToken}`, 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+              body: JSON.stringify({ id: victim.id, password: 'switch-target-pass-9' }),
+            });
+            if (pw.status === 403) ok('password policy: a switched session cannot change the password (switch cookie dropped)');
+            else fail('switched password change', `expected 403, got ${pw.status}`);
+          }
 
           if (switchCookie) {
             // The switch cookie, presented alongside the ORIGINAL ADMIN's
@@ -11445,6 +11617,45 @@ async function main() {
     }
   }
 
+  // 12c. Password policy, live: a weak password is refused on create with the
+  // problems named; the check route needs a session; the policy screen renders
+  // for an admin; the generic settings route cannot write the policy.
+  if (sessionCookie && csrfToken) {
+    const hdrs = { Cookie: `${sessionCookie}; astrobaas_csrf=${csrfToken}`, 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken };
+    const weak = await fetch(`${BASE}/api/users/create`, {
+      method: 'POST', headers: hdrs,
+      body: JSON.stringify({ name: 'Weak PW', email: 'weak-pw@example.com', role: 'author', password: 'password123' }),
+    });
+    const wj = await weak.json().catch(() => null);
+    const codes = wj?.error?.details?.problems?.map((p) => p.code) ?? [];
+    if (weak.status === 422 && codes.includes('too_short') && codes.includes('too_common')) ok('password policy: a weak password is refused on create (422, problems named)');
+    else fail('password policy create', `status=${weak.status} codes=${JSON.stringify(codes)}`);
+
+    const anonCheck = await fetch(`${BASE}/api/users/password-check`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'x' }),
+    });
+    if (anonCheck.status === 401 || anonCheck.status === 403) ok(`password policy: the check route refuses anonymous callers (${anonCheck.status})`);
+    else fail('password-check anonymous', `got ${anonCheck.status}`);
+
+    const staffCheck = await fetch(`${BASE}/api/users/password-check`, {
+      method: 'POST', headers: hdrs, body: JSON.stringify({ password: 'vellum tractor quietly 1987 orbit' }),
+    });
+    const sj = await staffCheck.json().catch(() => null);
+    if (staffCheck.status === 200 && sj?.data?.ok === true && sj?.data?.strength?.score >= 3) ok('password policy: the check route answers a signed-in admin');
+    else fail('password-check staff', `status=${staffCheck.status} body=${JSON.stringify(sj)?.slice(0, 200)}`);
+
+    const page = await fetch(`${BASE}/admin/users/password-policy`, { headers: { Cookie: sessionCookie } });
+    const html = await page.text();
+    if (page.status === 200 && html.includes('id="policy-form"') && html.includes('id="try-meter"')) ok('password policy: the admin screen renders');
+    else fail('password policy screen', `status=${page.status}`);
+
+    const generic = await fetch(`${BASE}/api/settings/update`, {
+      method: 'POST', headers: hdrs, body: JSON.stringify({ password_policy: { min_length: 8 } }),
+    });
+    if (generic.status === 400) ok('password policy: the generic settings route refuses the key');
+    else fail('password policy generic settings', `got ${generic.status}`);
+  }
+
   // 13. Login brute-force throttle fires after the per-IP+email limit (10/15min).
   // Uses a unique email so it can't affect the real admin login above.
   {
@@ -11483,7 +11694,7 @@ async function main() {
   // proof-of-work; its owner still signs in.
   {
     const OWNER = 'pow-owner@example.com';
-    const PW = 'Owner#Pass1';
+    const PW = 'Owner#Pass12';
     await clearOfLoginWindowBoundary();
     if (await makeUser(OWNER, PW)) {
       const wrong = [];
@@ -11532,7 +11743,7 @@ async function main() {
   // 13c. S3.10 — the two-factor step is counted per account.
   {
     const EMAIL = 'twofa-probe@example.com';
-    const PW = 'TwoFa#Pass1';
+    const PW = 'TwoFa#Pass12';
     const { totp } = await loadTotp();
     let secret = '';
     if (await makeUser(EMAIL, PW)) {
@@ -13774,7 +13985,7 @@ async function main() {
     const correct = await fetch(`${BASE}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'pow-owner@example.com', password: 'Owner#Pass1' }),
+      body: JSON.stringify({ email: 'pow-owner@example.com', password: 'Owner#Pass12' }),
     });
     if (correct.status === 429) ok('S3.9: ...for every account, from that address');
     else fail('S3.9 stuffing scope', `a correct sign-in from the refused address got ${correct.status}`);

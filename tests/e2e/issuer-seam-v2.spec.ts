@@ -3,7 +3,7 @@
  * (no issuer plugin installed) can show:
  *
  *  - Settings → Invoices explains the issuer order: only a decline passes a
- *    record on, and a record every issuer declines gets the internal reference;
+ *    record on, and a record every issuer declines takes the shop's own number;
  *  - the records API answers the issuer chain (empty here) and each record
  *    line's frozen tax treatment, which is `standard` only where VAT was
  *    charged and absent where the order cannot say;
@@ -36,7 +36,7 @@ test('issuer seam v2: Settings → Invoices explains the issuer order', async ({
   const status = section.locator('#invoice-issuer-status');
   await expect(status).toContainText('No issuer plugin is active');
   await expect(status).toContainText('only a decline passes a record on');
-  await expect(status).toContainText('internal reference');
+  await expect(status).toContainText("takes the shop's own number");
   await section.scrollIntoViewIfNeeded();
   await shot(page, 'issuer-seam-v2-settings');
   if (process.env.SHOT_DIR) await section.screenshot({ path: `${process.env.SHOT_DIR}/issuer-seam-v2-settings-section.png` });
@@ -96,7 +96,8 @@ test('issuer seam v2: a record carries its issuer chain and frozen tax treatment
     await expect(row).toHaveAttribute('data-state', 'final');
     await expect(row.locator('.invoice-declined')).toHaveCount(0);
     await expect(row.locator('.invoice-retry')).toHaveCount(0);
-    await expect(box).toContainText('not tax documents');
+    // No issuer: the shop numbers its own invoices (core numbering, on by default).
+    await expect(box).toContainText("take the shop's own number");
     await box.scrollIntoViewIfNeeded();
     await shot(page, 'issuer-seam-v2-order-records');
     if (process.env.SHOT_DIR) await box.screenshot({ path: `${process.env.SHOT_DIR}/issuer-seam-v2-order-row.png` });

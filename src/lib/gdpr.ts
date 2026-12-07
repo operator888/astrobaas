@@ -53,11 +53,31 @@ import { statusOf } from '../core/moderation';
 import {
   REVIEWS_TYPE, reviewsByEmail, anonymisedReviewPatch, announceReviewRemoved, type ReviewRow,
 } from './reviews';
-import type { ConsentLedgerRow, ContactMessage, Customer, EmailLogEntry, Order, Subscriber, User } from '../core/models';
+import type { ConsentLedgerRow, ContactMessage, Customer, DownloadLogRow, EmailLogEntry, Order, Subscriber, User } from '../core/models';
 import { emailHash, ERASED_PREFIX } from './consent-ledger';
 import { fieldsOfType, valuesAt } from './field-walk';
 import { deletePrivateFile } from './media/private-files';
 import { anonymisedEntitlements } from './commerce/download-entitlements';
+import { DOWNLOAD_LOG_ORDER_IDS_MAX, DOWNLOAD_LOG_PAGE_MAX, decodeLogCursor } from '../core/download-log-query';
+
+/**
+ * Every download-log row of these orders, newest first. Paged through to the
+ * end: an access request covers every row retained, not the newest page.
+ */
+async function downloadLogFor(orderIds: readonly string[]): Promise<DownloadLogRow[]> {
+  const out: DownloadLogRow[] = [];
+  for (let i = 0; i < orderIds.length; i += DOWNLOAD_LOG_ORDER_IDS_MAX) {
+    const chunk = orderIds.slice(i, i + DOWNLOAD_LOG_ORDER_IDS_MAX);
+    let after: { at: string; id: string } | null = null;
+    for (;;) {
+      const page = await LocalDB.queryDownloadLog({ order_ids: chunk, limit: DOWNLOAD_LOG_PAGE_MAX, after });
+      out.push(...page.rows);
+      after = page.next_cursor ? decodeLogCursor(page.next_cursor) : null;
+      if (!after) break;
+    }
+  }
+  return out.sort((a, b) => (a.at === b.at ? (a.id < b.id ? 1 : -1) : a.at < b.at ? 1 : -1));
+}
 
 /** Everything one email address appears in. */
 export interface SubjectData {
@@ -106,6 +126,12 @@ export interface SubjectData {
    */
   consent: ConsentLedgerRow[];
   /**
+   * Every download-log row of this person's orders (time, file, outcome,
+   * address, browser, bytes), newest first — the history the shop keeps of
+   * what they downloaded. See lib/commerce/download-log.ts.
+   */
+  downloads: DownloadLogRow[];
+  /**
    * Counts of the transient operational records that mention this address —
    * change-feed snapshots and webhook deliveries. Reported as counts rather
    * than dumped: they are internal bookkeeping, not something the subject
@@ -130,6 +156,11 @@ export interface EraseReport {
    * ip/ua removed — proof of consent is a legal obligation, see eraseSubject.
    */
   consentPseudonymised: number;
+  /**
+   * Download-log rows of the erased orders KEPT with ip and ua removed — the
+   * shop's count of what it delivered stays; who fetched it from where goes.
+   */
+  downloadLogScrubbed: number;
   /**
    * Published reviews kept as a RATING ONLY — name, email, order number, title
    * and body removed — so the product's average does not move because a
@@ -249,6 +280,7 @@ export async function collectSubjectData(rawEmail: string): Promise<SubjectData>
     emails: ((await LocalDB.getEmailLog(2000)) as EmailLogEntry[])
       .filter((e) => normaliseEmail(e.to) === email),
     consent: (await LocalDB.getConsentRows({ email })) as ConsentLedgerRow[],
+    downloads: await downloadLogFor(orders.map((o) => o.id)),
     operational: {
       // Counted where the rows are, by the same substring rule the erasure
       // deletes by (deleteContentChangesFor). Not a page of the feed: a
@@ -329,10 +361,13 @@ export function anonymisedOrderFields(order: Order): Partial<Order> {
     // frozen and never edited — except here, because the snapshot of the
     // buyer (name, address, email, ΑΦΜ) is exactly the identifying data this
     // function exists to remove, copied. The lines, the VAT per rate and the
-    // totals stay, like `tax_cents` does: they are the shop's books. The legal
-    // document, if one was issued, lives with the issuer, not here. Only the
-    // country is kept, for the same place-of-supply reason as
-    // `shipping_country` below.
+    // totals stay, like `tax_cents` does: they are the shop's books. The issued
+    // DOCUMENT is kept: an issuer's lives with the issuer, and core's archived
+    // PDF (lib/commerce/invoice-document.ts, under private uploads) stays as
+    // issued, buyer and all — tax law obliges the shop to keep the invoice it
+    // issued (Art. 17(3)(b) GDPR), and a write-once archive that an erasure
+    // rewrote would be neither. Only the country is kept on the record, for the
+    // same place-of-supply reason as `shipping_country` below.
     //
     // An order with NO records is given an empty list, deliberately: records
     // are written by compare-and-set against what was read, and a record
@@ -418,6 +453,7 @@ export async function eraseSubject(rawEmail: string): Promise<EraseReport> {
     deleted: { customers: 0, messages: 0, newsletter: 0, submissions: 0, reviews: 0, emails: 0, changeFeed: 0, webhookDeliveries: 0 },
     ordersAnonymised: 0,
     consentPseudonymised: 0,
+    downloadLogScrubbed: 0,
     reviewsAnonymised: 0,
     staffAccountFound: false,
     notes: [],
@@ -447,6 +483,18 @@ export async function eraseSubject(rawEmail: string): Promise<EraseReport> {
   // snapshots may no longer carry. Counted with the purge below.
   let orderFeedRows = 0;
   for (const id of erasedOrderIds) orderFeedRows += await LocalDB.deleteContentChangesFor(id);
+  // The download log of those orders: every row stays (the shop's record of
+  // what it delivered, and the order's counts agree with it), its address and
+  // browser go. Found by order id, so a guest order and an account order are
+  // both covered.
+  report.downloadLogScrubbed = await LocalDB.scrubDownloadLog(erasedOrderIds, new Date().toISOString());
+  if (report.downloadLogScrubbed > 0) {
+    report.notes.push(
+      `${report.downloadLogScrubbed} download record(s) were kept with the IP address and browser removed: `
+      + 'they are the shop\'s evidence that purchased files were delivered. They are deleted with the rest '
+      + 'of the download log when its retention period ends.',
+    );
+  }
   if (report.ordersAnonymised > 0) {
     report.notes.push(
       `${report.ordersAnonymised} order(s) were kept with their identifying fields removed, `
@@ -600,6 +648,7 @@ export async function eraseSubject(rawEmail: string): Promise<EraseReport> {
 
   if (report.ordersAnonymised === 0
     && report.consentPseudonymised === 0
+    && report.downloadLogScrubbed === 0
     && report.deleted.customers === 0
     && report.deleted.messages === 0
     && report.deleted.newsletter === 0

@@ -139,9 +139,9 @@ check('empty is not a template', () => {
 
 check('an override is used when it is valid', () => {
   const out = T.renderEmailTemplate('password_reset',
-    { site_title: 'Οπτική Γωνία', reset_link: 'https://x/y', expires_in: 'μία ώρα' },
+    { site_title: 'Example Shop', reset_link: 'https://x/y', expires_in: 'μία ώρα' },
     { subject: 'Νέος κωδικός για {{site_title}}', body: 'Πατήστε: {{reset_link}}' });
-  eq(out.subject, 'Νέος κωδικός για Οπτική Γωνία');
+  eq(out.subject, 'Νέος κωδικός για Example Shop');
   eq(out.text, 'Πατήστε: https://x/y');
   eq(out.customised, true);
 });
@@ -179,18 +179,21 @@ check('an unfilled placeholder becomes nothing, not braces in a customer inbox',
 });
 
 check('THE SUBJECT-ONLY TEMPLATE KEEPS ITS BUILT-IN BODY', () => {
-  // The order confirmation's body is an itemised document with a plain-text and
-  // an HTML rendering that have to agree.
-  const order = T.getEmailTemplate('order_confirmation');
-  ok(order.subjectOnly === true);
-  const out = T.renderEmailTemplate('order_confirmation',
-    { order_number: 'A-1', site_title: 'Shop' },
-    { subject: 'Your order {{order_number}}', body: 'REPLACED ENTIRELY' });
-  eq(out.subject, 'Your order A-1', 'the subject override was ignored');
+  // The back-in-stock and unpaid-reminder bodies are still built by code. (The
+  // order confirmation used to be subject-only; its body is a template now,
+  // with the itemisation as code-rendered blocks — see
+  // tests/email-templates-i18n.test.mjs.)
+  const def = T.getEmailTemplate('stock_back');
+  ok(def.subjectOnly === true);
+  ok(T.getEmailTemplate('order_confirmation').subjectOnly !== true, 'the confirmation body is still frozen');
+  const out = T.renderEmailTemplate('stock_back',
+    { product_name: 'Lamp', site_title: 'Shop' },
+    { subject: 'Back: {{product_name}}', body: 'REPLACED ENTIRELY' });
+  eq(out.subject, 'Back: Lamp', 'the subject override was ignored');
   ok(!out.text.includes('REPLACED ENTIRELY'), 'the body override was used');
 });
 
-check('...and an empty body is fine for it, while it is not for the others', () => {
+check('...and an empty body is fine for it (and for the confirmation, which keeps its built-in body), while it is not for the others', () => {
   ok(T.templateProblem(T.getEmailTemplate('order_confirmation'), { subject: 'Order {{order_number}}', body: '' }) === null);
   ok(T.templateProblem(T.getEmailTemplate('magic_link'), { subject: 'Hi', body: '' }));
 });
@@ -214,7 +217,7 @@ check('the save validates with the SAME function the renderer validates with', (
 check('RESET CLEARS rather than storing a copy of the default', () => {
   // Storing the built-in wording means a later improvement to it never reaches
   // this install.
-  ok(/updateSetting\(emailTemplateKey\(def\.id\), null\)/.test(code(tplRoute)), 'reset writes a copy');
+  ok(/updateSetting\(emailTemplateKey\(def\.id, locale\), null\)/.test(code(tplRoute)), 'reset writes a copy');
 });
 
 check('EVERY sender actually uses its template', () => {
@@ -231,8 +234,8 @@ check('EVERY sender actually uses its template', () => {
   // The newsletter confirmation takes the override as an ARGUMENT, so the check
   // is that the caller passes it — not that the function mentions it.
   ok(/emailTemplateKey\('newsletter_confirm'\)/.test(code(newsletterRoute)), 'the newsletter route never reads the override');
-  ok(/confirmEmail\([\s\S]{0,200}?tpl,?\s*\)/.test(code(newsletterRoute)), 'the newsletter route reads it and does not pass it');
-  ok(/renderEmailTemplate\('order_confirmation'/.test(code(orderConfirm)), 'the order confirmation ignores it');
+  ok(/confirmEmail\([\s\S]{0,200}?tpl,\s*emailLocale,?\s*\)/.test(code(newsletterRoute)), 'the newsletter route reads it and does not pass it');
+  ok(/(?:safeRender|renderEmailTemplate)\('order_confirmation'/.test(code(orderConfirm)), 'the order confirmation ignores it');
 });
 
 /* ═══════════════════════════ C-113 · subscriber events ════════════════════ */

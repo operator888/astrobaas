@@ -42,7 +42,7 @@ const MIN = 60_000;
 function installHook(LocalDB) {
   let pending = null;
   let fired = 0;
-  for (const name of ['compareAndSetOrderInvoiceRecords', 'updateOrder']) {
+  for (const name of ['compareAndSetOrderInvoiceRecords', 'compareAndSetOrderInvoiceRecordsNumbered', 'updateOrder']) {
     const original = LocalDB[name];
     if (typeof original !== 'function') continue;
     LocalDB[name] = async function hooked(...args) {
@@ -65,7 +65,8 @@ function installHook(LocalDB) {
   };
 }
 const recordWrite = (id) => (name, args) => args[0] === id
-  && (name === 'compareAndSetOrderInvoiceRecords' || (name === 'updateOrder' && !!args[1] && 'invoice_records' in args[1]));
+  && (name === 'compareAndSetOrderInvoiceRecords' || name === 'compareAndSetOrderInvoiceRecordsNumbered'
+    || (name === 'updateOrder' && !!args[1] && 'invoice_records' in args[1]));
 
 async function child(M) {
   const { LocalDB, inv, rules } = M;
@@ -176,7 +177,7 @@ async function child(M) {
     ctl.alpha = { on: false, needsSetting: false, behave: null, calls: [] };
     ctl.beta = { on: false, behave: null, calls: [] };
     await set('invoice_issuer', '');
-    await set('invoice_internal_reference_format', '');
+    await set('invoice_number_pattern', '');
     await set('invoice_record_on', 'paid');
   };
   const declines = (reason) => () => ({ ok: false, declined: true, reason });
@@ -186,26 +187,42 @@ async function child(M) {
     await reset();
     ctl.alpha.on = true;
     ctl.alpha.behave = declines('retail is switched off');
-    await set('invoice_internal_reference_format', 'REF-{n}');
+    await set('invoice_number_pattern', 'REF-{SEQ}');
     const o = await place();
     await pay(o);
     const rec = await recOf(o.id);
     out.d1 = {
       state: rules.documentState(rec), status: rec.issuer?.status ?? null, declined: rec.issuer?.declined ?? null,
-      ref: rec.internal_reference ?? null, error: rec.issuer?.error ?? null, calls: ctl.alpha.calls.length,
+      ref: rec.number ?? null, source: rec.number_source ?? null, error: rec.issuer?.error ?? null, calls: ctl.alpha.calls.length,
     };
     // Its refund: the credit of a sale nobody here issued is nobody's either.
     await refund(o.id, 100, 'admin-a', 'http://localhost');
     const memo = await memoOf(o.id);
     out.d1.memo = {
       state: memo ? rules.documentState(memo) : null, status: memo?.issuer?.status ?? null,
-      ref: memo?.internal_reference ?? null, calls: ctl.alpha.calls.length,
+      ref: memo?.number ?? null, calls: ctl.alpha.calls.length,
     };
-    // "Issue again" on a declined record asks again — the switch may be on now.
+    // "Issue again" on a declined record that took the shop's own number is
+    // REFUSED: it has its one number. With core numbering off it asks again —
+    // the switch may be on now.
     ctl.alpha.behave = null;
-    const again = await inv.issueInvoiceDocument(o.id, rec.id);
-    const after = await recOf(o.id);
-    out.d1.again = { called: again.ok && again.called, state: rules.documentState(after), number: after.issuer?.number ?? null, calls: ctl.alpha.calls.length };
+    const refused = await inv.issueInvoiceDocument(o.id, rec.id);
+    const kept = await recOf(o.id);
+    out.d1.refused = { code: refused.ok ? 'ok' : refused.code, number: kept.number, source: kept.number_source, calls: ctl.alpha.calls.length };
+    await set('invoice_numbering', 'off');
+    ctl.alpha.behave = declines('retail is switched off');
+    const o2 = await place();
+    await pay(o2);
+    const rec2 = await recOf(o2.id);
+    ctl.alpha.behave = null;
+    const c0 = ctl.alpha.calls.length;
+    const again = await inv.issueInvoiceDocument(o2.id, rec2.id);
+    const after = await recOf(o2.id);
+    out.d1.again = {
+      unnumbered: !rec2.number, called: again.ok && again.called, state: rules.documentState(after),
+      number: after.issuer?.number ?? null, recordNumber: after.number ?? null, source: after.number_source ?? null, calls: ctl.alpha.calls.length - c0,
+    };
+    await set('invoice_numbering', '');
   }
 
   /* ---- D2: the chosen issuer declines → the next active one is asked ---- */
@@ -243,11 +260,11 @@ async function child(M) {
     ctl.alpha.calls = []; ctl.beta.calls = [];
     ctl.alpha.behave = declines('a');
     ctl.beta.behave = declines('b');
-    await set('invoice_internal_reference_format', 'REF-{n}');
+    await set('invoice_number_pattern', 'REF-{SEQ}');
     const o3 = await place();
     await pay(o3);
     const r3 = await recOf(o3.id);
-    out.d2.both = { state: rules.documentState(r3), status: r3.issuer?.status, declined: r3.issuer?.declined, ref: !!r3.internal_reference };
+    out.d2.both = { state: rules.documentState(r3), status: r3.issuer?.status, declined: r3.issuer?.declined, ref: !!r3.number && r3.number_source === 'core' };
 
     // The precedence: the CHOSEN one first.
     ctl.alpha.calls = []; ctl.beta.calls = [];
@@ -273,14 +290,14 @@ async function child(M) {
     await reset();
     ctl.alpha.on = true;
     ctl.alpha.needsSetting = true;
-    await set('invoice_internal_reference_format', 'REF-{n}');
+    await set('invoice_number_pattern', 'REF-{SEQ}');
     await set('seam_alpha_enabled', false);
     filterSeen.length = 0;
     const o = await place();
     await pay(o);
     const off = await recOf(o.id);
     out.c = {
-      offIssuer: off.issuer ?? null, offRef: !!off.internal_reference, offCalls: ctl.alpha.calls.length,
+      offIssuer: off.issuer ?? null, offRef: !!off.number, offCalls: ctl.alpha.calls.length,
       filterCtx: filterSeen.some((c) => c?.settings?.shop_country === 'GR'),
     };
     await set('seam_alpha_enabled', true);
@@ -500,7 +517,7 @@ async function child(M) {
     ctl.alpha.behave = (doc) => (doc.kind === 'credit_memo' ? { ok: false, declined: true, reason: 'credits not supported' } : { ok: true, number: 'X' });
     await refund(o4.id, 100, 'admin-a', 'http://localhost');
     const m4 = await memoOf(o4.id);
-    out.f4 = { state: m4 ? rules.documentState(m4) : null, error: m4?.issuer?.error ?? '', ref: m4?.internal_reference ?? null };
+    out.f4 = { state: m4 ? rules.documentState(m4) : null, error: m4?.issuer?.error ?? '', ref: m4?.number ?? null };
 
     // F5: a stale claim can be marked issued elsewhere; a live one cannot.
     ctl.alpha.behave = () => ({ ok: false, error: 'x', retryable: true });
@@ -748,10 +765,14 @@ for (const driver of DRIVERS) {
 
   t(`D1: a decline is not a failure (${j(r.d1)})`, r.d1.state === 'final' && r.d1.status === 'declined' && r.d1.error === null && r.d1.calls === 1);
   t('D1: ...the reason is kept beside the record', same(r.d1.declined, [{ id: 'alpha', reason: 'retail is switched off' }]));
-  t('D1: ...and the no-issuer behaviour applies: the internal reference', /^REF-\d+$/.test(r.d1.ref ?? ''));
-  t(`D1: the credit of a declined sale is declined too, never sent, and gets its reference (${j(r.d1.memo)})`,
-    r.d1.memo.state === 'final' && r.d1.memo.status === 'declined' && /^REF-\d+$/.test(r.d1.memo.ref ?? '') && r.d1.memo.calls === 1);
-  t(`D1: "Issue again" asks a declined record again (${j(r.d1.again)})`, r.d1.again.called === true && r.d1.again.state === 'issued' && r.d1.again.calls === 2);
+  t(`D1: ...and the no-issuer behaviour applies: a CORE number, in the declining write (${r.d1.ref}, ${r.d1.source})`, /^REF-\d+$/.test(r.d1.ref ?? '') && r.d1.source === 'core');
+  t(`D1: the credit of a declined sale is declined too, never sent, and gets a core number in the memo series (${j(r.d1.memo)})`,
+    r.d1.memo.state === 'final' && r.d1.memo.status === 'declined' && /^CM-\d{4}-\d{5}$/.test(r.d1.memo.ref ?? '') && r.d1.memo.calls === 1);
+  t(`D1: "Issue again" on a declined record that took the shop's number is refused — one number (${j(r.d1.refused)})`,
+    r.d1.refused.code === 'conflict' && r.d1.refused.source === 'core' && r.d1.refused.calls === 1);
+  t(`D1: with core numbering off, "Issue again" asks a declined record again, and its number becomes THE number (${j(r.d1.again)})`,
+    r.d1.again.unnumbered && r.d1.again.called === true && r.d1.again.state === 'issued' && r.d1.again.calls === 1
+    && r.d1.again.recordNumber === r.d1.again.number && r.d1.again.source === 'alpha');
 
   t(`D2: the chosen issuer declines → the next active one issues it (${j(r.d2)})`,
     r.d2.state === 'issued' && r.d2.id === 'beta' && /^BETA-/.test(r.d2.number ?? '') && r.d2.alpha === 1 && r.d2.beta === 1

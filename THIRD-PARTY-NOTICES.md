@@ -175,6 +175,52 @@ Two pieces of third-party data are compiled into `src/plugins/finance`:
   misrepresented as the original profile." It is bundled unaltered
   (<https://www.color.org/srgbprofiles.xalter>).
 
+## Bundled data, not an npm package: the common-password list
+
+`src/lib/data/common-passwords.ts` (≈8 KB, 785 entries) is the blocklist the
+staff password policy checks against (`src/lib/common-passwords.ts`).
+`npm run audit:licenses` cannot see it, for the same reason as the font above.
+
+| | |
+| --- | --- |
+| **Upstream** | Mark Burnett's "10,000 most common passwords" list, as distributed in SecLists (`Passwords/Common-Credentials/10k-most-common.txt`, https://github.com/danielmiessler/SecLists) |
+| **Licence** | SecLists is MIT licensed (notice below). Burnett published the list for public research use; confirm against SecLists' own attribution when the list is regenerated |
+| **What is here** | The list's leading ≈700 entries, in approximately rank order, lower-cased — reproduced from memory when the policy was written (2026-10-13), not downloaded — plus ≈70 default-credential and shop-specific additions (`admin123`, `woocommerce`, `summer2025`…) written for this project |
+| **Obligations** | MIT: keep the copyright and permission notice with substantial portions |
+
+This is an INTERIM list. The plan calls for a top-100k list; to ship one,
+obtain the file, check its licence, and run
+`node scripts/gen-common-passwords.mjs <list.txt> --source "<what and where from>"`,
+then update this section.
+
+SecLists licence notice:
+
+```
+MIT License
+
+Copyright (c) 2018 Daniel Miessler
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
 ## What is deliberately NOT audited
 
 - **Development dependencies.** They are not redistributed.

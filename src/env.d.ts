@@ -6,6 +6,11 @@ declare namespace App {
     /** Authenticated user for this request, or null. Set by src/middleware.ts. */
     user: { id: string; role: import('./lib/auth').Role } | null;
     /**
+     * Set when `user` is a SWITCHED session ("switch user", C-141): the id of
+     * the admin actually acting. Password changes are refused under it.
+     */
+    switchedBy?: string;
+    /**
      * The ADMIN interface language for this request, and a translator bound to
      * it. Set by src/middleware.ts.
      *

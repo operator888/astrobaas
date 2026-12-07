@@ -73,24 +73,30 @@ export function vatReturn(
     }
   };
   const booked = bookedDocuments(docs);
-  if (basis === 'soll') {
-    for (const d of booked) if (inPeriod(d.issue_date, period)) add(d, 1);
+  // EU B2B sales (Kz 21, Kz 41) are declared in the period of the supply —
+  // the invoice — on EITHER basis (§ 18b UStG): no VAT is due on them here, so
+  // the Ist rule (taxed when paid) has nothing to defer, and the ZM, which
+  // reads the invoice date, must agree with the return.
+  const supplyDated = (d: FinanceDocument) => basis === 'soll' || d.tax_treatment === 'reverse_charge_eu' || d.tax_treatment === 'intra_community_supply';
+  {
+    for (const d of booked) if (supplyDated(d) && inPeriod(d.issue_date, period)) add(d, 1);
     // Skonto and written-off differences reduce the taxable amount in the
     // period they happen (§ 17 Abs. 1 UStG), split across the invoice's rates.
     const byId = new Map(booked.map((d) => [d.id, d]));
     for (const p of payments) {
       if (p.method !== 'discount' || !inPeriod(p.date, period)) continue;
       const d = byId.get(p.document_id);
-      if (!d) continue;
+      if (!d || !supplyDated(d)) continue;
       add(d, -1, splitByGroups(p.amount_cents, bookingGroups(d)).map((x) => ({ ...x.group, net_cents: x.net_cents, tax_cents: x.tax_cents })));
     }
-  } else {
+  }
+  if (basis === 'ist') {
     // Ist: the share of each document paid inside the period. Shares are
     // taken on the RUNNING total of payments, so a document paid in three
     // instalments declares exactly its own VAT in the end — no cent lost to
     // rounding each part separately. A discount is money never received:
     // under Ist it is simply never taxed.
-    const byId = new Map(booked.map((d) => [d.id, d]));
+    const byId = new Map(booked.filter((d) => !supplyDated(d)).map((d) => [d.id, d]));
     const perDoc = new Map<string, Payment[]>();
     for (const p of payments) {
       if (p.method === 'discount' || !byId.has(p.document_id)) continue;
@@ -138,6 +144,9 @@ export function vatReturn(
       // §13b: we owe the VAT and deduct it again, at each line's own rate
       // (7 % for books, 19 % for most services).
       const net = e.net_cents;
+      if (e.lines.some((l) => !l.tax_rate)) {
+        notes.push(`Reverse-charge expense ${e.supplier_name} ${e.invoice_number ?? ''} (${e.date}) has a line at 0 %: the VAT you owe on it (Kz 47/85) and may deduct (Kz 67) is missing — set the German rate on the line.`);
+      }
       const tax = e.lines.length
         ? e.lines.reduce((s, l) => s + Math.round((l.net_cents * (l.tax_rate || 0)) / 100), 0)
         : Math.round((net * 19) / 100);
@@ -485,7 +494,14 @@ export function datevBookings(
         due_date: e.due_date,
       });
     }
-    if (e.reverse_charge) warnings.push(`${docNo} (${e.supplier_name}): reverse-charge purchase exported with BU key ${inputTaxKey(19, true, ov)} — confirm the key with your Steuerberater.`);
+    if (e.reverse_charge) {
+      warnings.push(`${docNo} (${e.supplier_name}): reverse-charge purchase exported with BU key ${inputTaxKey(19, true, ov)} — confirm the key with your Steuerberater.`);
+      // The key books 19 %: a line at another rate would get the wrong VAT in
+      // DATEV. Which key the Steuerberater wants for it is theirs to say.
+      for (const rate of new Set(e.lines.map((l) => l.tax_rate).filter((r) => r !== 19))) {
+        warnings.push(`${docNo} (${e.supplier_name}): a reverse-charge line at ${rate} % was exported with BU key ${inputTaxKey(rate, true, ov)}, which books 19 % — correct the key in DATEV (ask your Steuerberater which one).`);
+      }
+    }
     if (e.status === 'paid' && e.paid_date && inPeriod(e.paid_date, period) && !e.bank_tx_id) {
       out.push({
         // A supplier credit note (negative gross) paid back to us flips the side.

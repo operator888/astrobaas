@@ -23,6 +23,7 @@ export const chrome = {
   'admin.chrome.categories': 'Κατηγορίες',
   'admin.chrome.products': 'Προϊόντα',
   'admin.chrome.orders': 'Παραγγελίες',
+  'admin.chrome.invoices': 'Τιμολόγια',
   'admin.chrome.customers': 'Πελάτες',
   'admin.chrome.coupons': 'Κουπόνια',
   'admin.chrome.media': 'Πολυμέσα',

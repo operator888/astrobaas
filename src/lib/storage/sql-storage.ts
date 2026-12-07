@@ -19,6 +19,7 @@
 import type { PostQuery, PagedResult } from '../../core/post-query';
 import { defaultLocale, locales } from '../i18n';
 import type { Client, InValue } from '@libsql/client';
+import { clampLogLimit, encodeLogCursor, type DownloadLogQuery, type DownloadLogPage } from '../../core/download-log-query';
 import {
   openSqlite, applyLocalSqlitePragmas, registerLocalSqlite, type LocalSqliteHolder, type SqliteOpenOptions,
 } from './local-sqlite';
@@ -48,6 +49,8 @@ import type {
   OrderTagsWrite,
   OrderTimelineWrite,
   OrderInvoiceRecordsWrite,
+  OrderInvoiceRecordsNumberedWrite,
+  DocumentCounterClaim,
   OrderFieldWrite,
   OrderCasField,
   IdempotencyClaim,
@@ -71,6 +74,8 @@ import type {
   Subscriber,
   ConsentReceipt,
   ConsentLedgerRow,
+  DownloadLogRow,
+  DownloadOutcome,
   EmailLogEntry,
   PluginRecord,
   CustomEntity,
@@ -363,6 +368,14 @@ export class SqlStorage implements Storage, LocalSqliteHolder {
         + "AND json_extract(NEW.data, '$.confirmed_at') IS json_extract(OLD.data, '$.confirmed_at')) "
         + "BEGIN SELECT RAISE(ABORT, 'consent_ledger is append-only'); END",
       );
+      // The download log (lib/commerce/download-log.ts): one row per download
+      // attempt. Its own table — never `custom_entities`, whose writes feed the
+      // public change feed. The filtered columns are real columns so the
+      // report's filters and the retention purge are index reads.
+      ddl.push('CREATE TABLE IF NOT EXISTS download_log (id TEXT PRIMARY KEY, at TEXT NOT NULL, order_id TEXT NOT NULL, product_id TEXT, outcome TEXT NOT NULL, data TEXT NOT NULL)');
+      ddl.push('CREATE INDEX IF NOT EXISTS idx_download_log_at ON download_log (at, id)');
+      ddl.push('CREATE INDEX IF NOT EXISTS idx_download_log_order ON download_log (order_id, at)');
+      ddl.push('CREATE INDEX IF NOT EXISTS idx_download_log_product ON download_log (product_id, at)');
       // The outbound email log. `recipient` is a column rather than a JSON
       // extract because the erasure path deletes by it, and that must not be a
       // full-table scan on a shop with a busy transactional mailer.
@@ -1202,6 +1215,18 @@ export class SqlStorage implements Storage, LocalSqliteHolder {
   async getOrder(id: string): Promise<Order | null> {
     return (await this.byId<Order>('orders', id)) ?? null;
   }
+  /** Chunked `id IN (…)` reads: an indexed lookup per chunk, never the whole table. */
+  async getOrdersByIds(ids: readonly string[]): Promise<Order[]> {
+    await this.ensureReady();
+    const out: Order[] = [];
+    const unique = [...new Set(ids)];
+    for (let i = 0; i < unique.length; i += 200) {
+      const chunk = unique.slice(i, i + 200);
+      const res = await this.exec(`SELECT data FROM orders WHERE id IN (${chunk.map(() => '?').join(', ')})`, chunk);
+      for (const r of res.rows) out.push(JSON.parse(String(r.data)) as Order);
+    }
+    return out;
+  }
   async createOrder(o: Omit<Order, 'id' | 'created_at' | 'updated_at'>): Promise<Order> {
     const rec: Order = { ...(o as Order), id: newId(), created_at: nowIso(), updated_at: nowIso() };
     await this.insert('orders', rec);
@@ -1416,6 +1441,105 @@ export class SqlStorage implements Storage, LocalSqliteHolder {
     id: string, expected: unknown, next: readonly InvoiceDocument[],
   ): Promise<OrderInvoiceRecordsWrite> {
     return this.compareAndSetOrderArray(id, 'invoice_records', expected, next);
+  }
+
+  /**
+   * Storage.compareAndSetOrderInvoiceRecordsNumbered — records and counters in
+   * ONE write transaction (`client.batch(…, 'write')`).
+   *
+   *  1. Make sure each counter row exists (INSERT OR IGNORE: it never touches
+   *     a row that does), then read each counter's value.
+   *  2. Compute the numbers and the records that carry them.
+   *  3. One batch:
+   *     - the order UPDATE, conditional on the records still being `expected`
+   *       AND every counter still holding the value read in 1;
+   *     - per counter, an UPDATE to the new value, conditional on it still
+   *       holding the value read AND on the order now holding exactly the new
+   *       records — i.e. on the first statement having landed.
+   *     SQLite runs a write transaction alone, so nothing lands between the
+   *     statements: either the records and every counter move together, or
+   *     nothing does and the caller re-reads. No number is ever taken without
+   *     its record, and no two records get one number.
+   */
+  async compareAndSetOrderInvoiceRecordsNumbered(
+    id: string, expected: unknown, counters: readonly DocumentCounterClaim[], build: (numbers: number[]) => InvoiceDocument[],
+  ): Promise<OrderInvoiceRecordsNumberedWrite> {
+    await this.ensureReady();
+    const names = [...new Set(counters.map((c) => c.name))];
+    const others = [...new Set(counters.flatMap((c) => [...(c.also ?? [])]))].filter((x) => !names.includes(x));
+    for (const other of others) {
+      const cid = `seq:${other}`;
+      await this.exec('INSERT OR IGNORE INTO counters (id, data) VALUES (?, ?)', [cid, JSON.stringify({ id: cid, value: 0 })]);
+    }
+    const read: Record<string, number> = {};
+    for (const name of names) {
+      const cid = `seq:${name}`;
+      await this.exec('INSERT OR IGNORE INTO counters (id, data) VALUES (?, ?)', [cid, JSON.stringify({ id: cid, value: 0 })]);
+      const res = await this.exec("SELECT json_extract(data, '$.value') AS v FROM counters WHERE id = ?", [cid]);
+      const v = Number(res.rows[0]?.v);
+      read[name] = Number.isFinite(v) ? v : 0;
+    }
+    const taken: Record<string, number> = {};
+    const numbers = counters.map((c) => {
+      const cur = taken[c.name] ?? read[c.name];
+      const n = Math.max(cur + 1, Math.max(1, Math.floor(c.start) || 1));
+      taken[c.name] = n;
+      return n;
+    });
+    const next = build(numbers);
+
+    const args: InValue[] = [];
+    const expr = this.patchExpr('data', { invoice_records: next.length ? [...next] : undefined, updated_at: nowIso() }, args);
+    const where: string[] = ['id = ?'];
+    args.push(id);
+    if (expected === undefined) {
+      where.push("json_type(data, '$.invoice_records') IS NULL");
+    } else if (Array.isArray(expected)) {
+      where.push("json_type(data, '$.invoice_records') = 'array'");
+      where.push("json_extract(data, '$.invoice_records') = json(?)");
+      args.push(JSON.stringify(expected));
+    } else {
+      where.push("json_type(data, '$.invoice_records') IS NOT NULL");
+      where.push("json_type(data, '$.invoice_records') <> 'array'");
+    }
+    for (const name of names) {
+      where.push("(SELECT json_extract(c.data, '$.value') FROM counters c WHERE c.id = ?) = ?");
+      args.push(`seq:${name}`, read[name]);
+    }
+    const landed = next.length
+      ? { sql: "EXISTS (SELECT 1 FROM orders o WHERE o.id = ? AND json_extract(o.data, '$.invoice_records') = json(?))", args: [id, JSON.stringify(next)] as InValue[] }
+      : { sql: "EXISTS (SELECT 1 FROM orders o WHERE o.id = ? AND json_type(o.data, '$.invoice_records') IS NULL)", args: [id] as InValue[] };
+    const stmts = [
+      { sql: `UPDATE orders SET data = ${expr} WHERE ${where.join(' AND ')} RETURNING data`, args },
+      ...names.map((name) => ({
+        sql: `UPDATE counters SET data = json_set(data, '$.value', ?) WHERE id = ? AND json_extract(data, '$.value') = ? AND ${landed.sql}`,
+        args: [taken[name], `seq:${name}`, read[name], ...landed.args] as InValue[],
+      })),
+      // The other mode's counters: raised, never lowered (MAX), once the order landed.
+      ...others.map((other) => {
+        const n = Math.max(0, ...counters.map((c, i) => ((c.also ?? []).includes(other) ? numbers[i] : 0)));
+        return {
+          sql: `UPDATE counters SET data = json_set(data, '$.value', MAX(COALESCE(json_extract(data, '$.value'), 0), ?)) WHERE id = ? AND ${landed.sql}`,
+          args: [n, `seq:${other}`, ...landed.args] as InValue[],
+        };
+      }),
+    ];
+    const results = await this.client.batch(stmts, 'write');
+    const row = results[0]?.rows?.[0];
+    if (!row) {
+      return (await this.byId<Order>('orders', id)) ? { outcome: 'changed' } : { outcome: 'missing' };
+    }
+    const updated = JSON.parse(String(row.data)) as Order;
+    await this.recordChange('order', id, 'update', updated, ['invoice_records']);
+    return { outcome: 'applied', order: updated, numbers };
+  }
+
+  /** Storage.peekSequence. */
+  async peekSequence(name: string): Promise<number> {
+    await this.ensureReady();
+    const res = await this.exec("SELECT json_extract(data, '$.value') AS v FROM counters WHERE id = ?", [`seq:${name}`]);
+    const v = Number(res.rows[0]?.v);
+    return Number.isFinite(v) ? v : 0;
   }
 
   /** The shared conditional UPDATE behind the two compare-and-set methods above. */
@@ -2038,6 +2162,81 @@ export class SqlStorage implements Storage, LocalSqliteHolder {
       n += 1;
     }
     return n;
+  }
+
+  /* ---------- download log ---------- */
+  /** INSERT OR IGNORE: an existing id is left as it is (the migration re-runs safely). */
+  async appendDownloadLog(row: DownloadLogRow): Promise<boolean> {
+    await this.ensureReady();
+    const copy = JSON.parse(JSON.stringify(row)) as DownloadLogRow;
+    const res = await this.exec(
+      'INSERT OR IGNORE INTO download_log (id, at, order_id, product_id, outcome, data) VALUES (?, ?, ?, ?, ?, ?)',
+      [copy.id, copy.at, copy.order_id, copy.product_id ?? null, copy.outcome, JSON.stringify(copy)],
+    );
+    return Number(res.rowsAffected ?? 0) > 0;
+  }
+  async appendDownloadLogRows(rows: readonly DownloadLogRow[]): Promise<number> {
+    let n = 0;
+    for (const row of rows) if (await this.appendDownloadLog(row)) n += 1;
+    return n;
+  }
+  /** The WHERE clause for a query's filters — the SQL half of matchesDownloadLogQuery. */
+  private downloadLogWhere(q: DownloadLogQuery): { where: string[]; args: InValue[] } {
+    const where: string[] = [];
+    const args: InValue[] = [];
+    if (q.order_ids) {
+      if (q.order_ids.length === 0) where.push('0');
+      else { where.push(`order_id IN (${q.order_ids.map(() => '?').join(', ')})`); args.push(...q.order_ids); }
+    }
+    if (q.product_id !== undefined) { where.push('product_id = ?'); args.push(q.product_id); }
+    if (q.outcome !== undefined) { where.push('outcome = ?'); args.push(q.outcome); }
+    if (q.from !== undefined) { where.push('at >= ?'); args.push(q.from); }
+    if (q.to !== undefined) { where.push('at < ?'); args.push(q.to); }
+    return { where, args };
+  }
+  async queryDownloadLog(q: DownloadLogQuery): Promise<DownloadLogPage> {
+    await this.ensureReady();
+    const { where, args } = this.downloadLogWhere(q);
+    if (q.after) { where.push('(at < ? OR (at = ? AND id < ?))'); args.push(q.after.at, q.after.at, q.after.id); }
+    const limit = clampLogLimit(q.limit);
+    const cond = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+    // One more than the page, to know whether there is a next one.
+    const res = await this.exec(`SELECT data FROM download_log${cond} ORDER BY at DESC, id DESC LIMIT ?`, [...args, limit + 1]);
+    const all = res.rows.map((r) => JSON.parse(String(r.data)) as DownloadLogRow);
+    const rows = all.slice(0, limit);
+    return { rows, next_cursor: all.length > limit && rows.length ? encodeLogCursor(rows[rows.length - 1]) : null };
+  }
+  async countDownloadLog(q: DownloadLogQuery): Promise<Partial<Record<DownloadOutcome, number>>> {
+    await this.ensureReady();
+    const { where, args } = this.downloadLogWhere(q);
+    const cond = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+    const res = await this.exec(`SELECT outcome, COUNT(*) AS n FROM download_log${cond} GROUP BY outcome`, args);
+    const out: Partial<Record<DownloadOutcome, number>> = {};
+    for (const r of res.rows) out[String(r.outcome) as DownloadOutcome] = Number(r.n);
+    return out;
+  }
+  async scrubDownloadLog(orderIds: readonly string[], erasedAt: string): Promise<number> {
+    await this.ensureReady();
+    let n = 0;
+    for (let i = 0; i < orderIds.length; i += 200) {
+      const chunk = orderIds.slice(i, i + 200);
+      const res = await this.exec(
+        `SELECT id, data FROM download_log WHERE order_id IN (${chunk.map(() => '?').join(', ')})`, [...chunk],
+      );
+      for (const r of res.rows) {
+        const row = JSON.parse(String(r.data)) as DownloadLogRow;
+        if (row.ip === undefined && row.ua === undefined) continue;
+        const { ip: _ip, ua: _ua, ...rest } = row;
+        await this.exec('UPDATE download_log SET data = ? WHERE id = ?', [JSON.stringify({ ...rest, erased_at: erasedAt }), r.id as InValue]);
+        n += 1;
+      }
+    }
+    return n;
+  }
+  async purgeDownloadLog(before: string): Promise<number> {
+    await this.ensureReady();
+    const res = await this.exec('DELETE FROM download_log WHERE at < ?', [before]);
+    return Number(res.rowsAffected ?? 0);
   }
 
   /* ---------- plugins ---------- */

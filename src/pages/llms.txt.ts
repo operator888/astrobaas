@@ -74,12 +74,20 @@ PATCH  /api/orders/tags           { from, to } rename on every order.       [edi
 DELETE /api/orders/tags?tag=      Remove a tag from every order.            [editor+]
 GET    /api/orders/{id}/timeline  Everything that happened to an order; ?filter= status|payments|shipments|notes|other, ?format=csv. [editor+]
 POST   /api/orders/{id}/timeline  Add a staff comment { text } to the timeline. [editor+]
-GET    /api/orders/{id}/invoice-records  Invoice/credit-memo RECORDS (non-fiscal). [editor+]
-POST   /api/orders/{id}/invoice-records  { action: create|finalise|cancel|credit|
-                                  issued_externally|issue, record_id? }.     [admin]  
-GET    /api/invoice-records/{id}/pdf     A record as PDF; staff, or ?token= receipt token.
+GET    /api/orders/{id}/invoice-records  An order's invoices + credit memos, what is left to invoice, its refunds. [editor+]
+POST   /api/orders/{id}/invoice-records  { action: create|finalise|cancel|credit|pay|email|archive|
+                                  issued_externally|issue|sync, record_id?, lines?: [{line,qty}], shipping? }. [admin]
+GET    /api/invoice-records/{id}/pdf     The document PDF (archive / issuer's / render); staff, or ?token= receipt token.
+GET    /api/admin/invoices        All invoices + memos; ?status=draft|issued|paid|cancelled|failed&from=&to=&kind=&q=&format=csv. [editor+]
+GET    /api/admin/invoices/{id}   One invoice/memo with pdf_url, print_url, thermal_url. [editor+]
+PATCH  /api/admin/invoices/{id}/status  { status: paid|cancelled } — cancel = storno memo, number kept. [admin]
+POST   /api/admin/invoices/{id}/email   Email it to the buyer, PDF attached. [admin]
+GET    /invoices/{id}/print       Print view (A4; ?format=thermal = 80 mm); staff, or ?token=.
 GET    /api/orders/{id}/downloads Download entitlements + log for an order.  [editor+]
-POST   /api/orders/{id}/downloads { action: revoke|restore|reset|grant, entitlement_id }. [editor+]
+POST   /api/orders/{id}/downloads { action: revoke|restore|reset|grant|extend|resend,
+                                  entitlement_id?, days?, downloads? }.     [editor+]
+GET    /api/orders/downloads      Downloads report: every attempt, ?from=&to=&product_id=
+                                  &customer=&order=&outcome=&cursor=; ?format=csv. [editor+]
 GET    /api/downloads?receipt=    The buyer's downloads, with signed links (receipt token).
 GET    /api/downloads/{token}     Download a purchased file (signed, expiring, counted link).
 POST   /api/downloads/upload      Store a product file privately → private:pf_<id>. [editor+]
@@ -245,6 +253,19 @@ Scopes: "<posts|content|media|products|orders|customers|messages|finance>:<read|
         storefront server is calling for (plugins see them as ctx.client);
         ignored on anonymous and cookie requests, and an unparseable IP falls
         back to the real address.
+
+## Email wording (per language)
+GET    /api/email-templates?locale=el   Templates in one email language,  [admin]
+                                  with a preview from the real builder.
+PUT    /api/email-templates       { id, locale?, subject, body } — saved as  [admin]
+                                  email_template_<id>.<locale>; refused (400)
+                                  without a required placeholder.
+DELETE /api/email-templates?id=&locale=  Back to the built-in wording.   [admin]
+POST   /api/email-templates/preview { id, locale?, subject?, body?, order_number? } [admin]
+POST   /api/email-templates/test    same + to? → sent via deliverEmail;    [admin]
+                                  10 per admin per hour.
+Setting email_locale (staff-only, via POST /api/settings/update): the language
+of every transactional email; unset = site default locale, then en.
 
 ## Webhooks (outbound events)
 POST   /api/webhooks              Register { url, events[], active? }; the

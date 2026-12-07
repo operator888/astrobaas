@@ -177,7 +177,13 @@ export function parseMt940(input: string): ParsedStatement {
         bookingDate = `${y}-${m[2].slice(0, 2)}-${m[2].slice(2, 4)}`;
       }
       const dc = m[3];
-      const cents = parseAmountToCents(m[5]) ?? 0;
+      const cents = mt940Cents(m[5]);
+      if (cents === null) {
+        // Never 0: a line booked as "0,00 €" is a payment that silently vanishes.
+        warnings.push(`Unreadable amount "${String(m[5]).slice(0, 20)}" in :61: line; skipped.`);
+        pending = null;
+        continue;
+      }
       const credit = dc === 'C' || dc === 'RD';
       pending = {
         booking_date: bookingDate,
@@ -322,4 +328,16 @@ export function parseStatement(content: string): ParsedStatement {
   if (/<Document[\s>]/.test(head) || /camt\.05/.test(head)) return distinctFingerprints(parseCamt053(content));
   if (/^:20:/m.test(head) || /:61:/.test(content.slice(0, 20000))) return distinctFingerprints(parseMt940(content));
   return distinctFingerprints(parseBankCsv(content));
+}
+
+/**
+ * A SWIFT MT940 amount: digits, a comma, and zero to two decimals — "1500,",
+ * "1500,5" and "1500,00" are all valid and all mean the same order of money.
+ * The general amount reader refuses a trailing comma, which used to turn
+ * "1500," into 0.
+ */
+export function mt940Cents(raw: unknown): number | null {
+  const m = String(raw ?? '').trim().match(/^(\d{1,15}),(\d{0,2})$/);
+  if (!m) return null;
+  return Number(m[1]) * 100 + Number((m[2] + '00').slice(0, 2));
 }

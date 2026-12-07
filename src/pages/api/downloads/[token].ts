@@ -20,14 +20,18 @@
  *
  * Refusals are JSON with a stable `error.reason` (`downloads.<code>`), so a
  * storefront can explain "expired" differently from "limit reached".
+ *
+ * Every attempt with a correctly signed link — served or refused — is a row
+ * in the download log (lib/commerce/download-log.ts). A forged or expired
+ * signature and a rate-limited request are not: neither names an order that
+ * can be trusted.
  */
 import type { APIRoute } from 'astro';
 import { LocalDB } from '../../../lib/localdb';
 import { ApiResponseBuilder } from '../../../lib/api-response';
 import { sharedRateLimitStore } from '../../../lib/rate-limit';
-import { claimDownload, readDownloadToken, refusal } from '../../../lib/commerce/download-entitlements';
-import { privateDownloadId } from '../../../lib/product-fields';
-import { readPrivateFileMeta, openPrivateFileStream } from '../../../lib/media/private-files';
+import { readDownloadToken, refusal, serveDownload } from '../../../lib/commerce/download-entitlements';
+import { requestClient } from '../../../lib/client-address';
 
 export const prerender = false;
 
@@ -65,34 +69,26 @@ export const GET: APIRoute = async ({ params, locals }) => {
     const allowed = await sharedRateLimitStore().hit(`download:${locals.ip ?? 'unknown'}`, 60_000, PER_MINUTE);
     if (!allowed) return ApiResponseBuilder.error(429, 'Too many downloads; try again in a minute.');
 
-    const claim = await claimDownload(token, locals.ip ?? null);
-    if (!claim.ok) return refuse(claim.code);
-
-    const { file } = claim;
-    const pfId = privateDownloadId(file.url);
-    if (pfId) {
-      const meta = await readPrivateFileMeta(pfId);
-      const opened = meta ? await openPrivateFileStream(meta) : null;
-      if (!meta || !opened) {
-        console.error(`[downloads] private file ${pfId} for entitlement ${claim.entitlement.id} is missing`);
-        return refuse('file_missing');
-      }
-      const ext = meta.rel.split('.').pop() ?? '';
-      const name = /\.[a-z0-9]{2,5}$/i.test(file.name) || !ext ? file.name : `${file.name}.${ext}`;
-      return new Response(opened.stream, {
+    // Check, count, open and LOG in one place (serveDownload). The address and
+    // browser in the log row are `requestClient(locals)` — the identity the
+    // limiter above charges, never a second reading of the headers.
+    const served = await serveDownload(token, requestClient(locals));
+    if (served.kind === 'refuse') return refuse(served.code);
+    if (served.kind === 'stream') {
+      return new Response(served.stream, {
         status: 200,
         headers: {
           ...NO_STORE,
-          'Content-Type': meta.mime_type,
-          'Content-Length': String(opened.size),
-          'Content-Disposition': disposition(name),
+          'Content-Type': served.mimeType,
+          'Content-Length': String(served.size),
+          'Content-Disposition': disposition(served.filename),
           'X-Content-Type-Options': 'nosniff',
         },
       });
     }
     // https or own media: the buyer is sent there. See the header for what
     // that discloses.
-    return new Response(null, { status: 302, headers: { ...NO_STORE, Location: file.url } });
+    return new Response(null, { status: 302, headers: { ...NO_STORE, Location: served.location } });
   } catch (err) {
     console.error('Download error:', err);
     return ApiResponseBuilder.serverError('Could not serve the download');

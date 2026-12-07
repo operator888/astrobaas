@@ -19,9 +19,11 @@
  * Pure, like `buildOrderConfirmation`: no database, no transport, so its tests
  * state the exact bytes.
  */
-import { formatMoney } from '../money-format';
 import { escapeHtml as esc } from '../escape-html';
 import type { Order } from '../../core/models';
+import { emailStrings } from './email-strings';
+import { emailLayoutHtml, emailFooterText, buttonHtml, noticeBoxHtml } from '../email-layout';
+import { customerName, orderLinesBlock, safeRender } from './order-confirmation';
 
 /** Header injection is impossible if newlines never reach a header. */
 function headerSafe(s: string): string {
@@ -37,10 +39,17 @@ export interface ShippedNotice {
 
 export interface ShippedOptions {
   siteTitle?: string;
-  /** Public origin, for the receipt link. Omitted means no link is rendered. */
+  /** Public site origin, for the footer link. */
+  siteUrl?: string;
+  /** Absolute receipt link. Omitted means no receipt button. */
   receiptLink?: string;
-  /** Operator's subject wording (C-112), already rendered. */
+  /** A subject that wins over the template's (callers that rendered their own). */
   subject?: string;
+  /** The email language (lib/email-locale.ts). Default English. */
+  locale?: string;
+  /** The stored `order_shipped` template for that language. Absent = built-in. */
+  template?: unknown;
+  warn?: (message: string) => void;
 }
 
 /**
@@ -49,6 +58,9 @@ export interface ShippedOptions {
  * Null rather than throwing for the same reason the confirmation does it: an
  * order can legitimately have no email (taken over the counter), and that is
  * not an error worth failing a dispatch over.
+ *
+ * The prose is a template (`order_shipped`, per language); the tracking
+ * details, the item lines and the receipt button are blocks rendered here.
  */
 export function buildShippedNotice(
   order: Order,
@@ -59,51 +71,59 @@ export function buildShippedNotice(
   // No tracking, no notice. The whole message is "here is where it is".
   if (!order.tracking_number && !order.tracking_url) return null;
 
-  const shop = headerSafe(opts.siteTitle?.trim() || 'Your order');
+  const locale = opts.locale || 'en';
+  const S = emailStrings(locale);
+  const shop = headerSafe(opts.siteTitle?.trim() || S.fallbackShop);
   const number = headerSafe(String(order.number ?? order.id ?? '—'));
   const carrier = headerSafe(String(order.tracking_carrier ?? '').trim());
   const code = headerSafe(String(order.tracking_number ?? '').trim());
-  const url = String(order.tracking_url ?? '').trim();
+  // Only an http(s) URL is ever stored (`safeTrackingUrl`), so this cannot
+  // become a `javascript:` link in a mail client that follows one. Checked
+  // again here because an order written by an older build may hold anything.
+  const url = safeTrackingUrl(order.tracking_url) ?? '';
+  const siteUrl = opts.siteUrl ? opts.siteUrl.replace(/\/+$/, '') : '';
 
-  const lines: string[] = [`Your order ${number} is on its way.`, ''];
-  if (carrier) lines.push(`Carrier: ${carrier}`);
-  if (code) lines.push(`Tracking number: ${code}`);
-  if (url) lines.push(`Track it: ${url}`);
-  lines.push('');
+  const trackingText = [
+    carrier ? `${S.carrier}: ${carrier}` : '',
+    code ? `${S.trackingNumber}: ${code}` : '',
+    url ? `${S.trackText}: ${url}` : '',
+  ].filter(Boolean).join('\n');
+  const trackingHtml = noticeBoxHtml([
+    carrier ? `${esc(S.carrier)}: ${esc(carrier)}` : '',
+    code ? `${esc(S.trackingNumber)}: <strong>${esc(code)}</strong>` : '',
+  ].filter(Boolean).join('<br>') || '&nbsp;') + (url ? buttonHtml(url, S.trackButton) : '');
+
   // The line items, so the customer can see WHAT shipped without opening
   // anything — the second question after "where is it".
-  const items = (Array.isArray(order.items) ? order.items : []).map((i) => {
-    const raw = i as { qty?: unknown; name?: unknown; total_cents?: unknown };
-    return {
-      qty: Number(raw.qty ?? 1) || 1,
-      name: String(raw.name ?? 'item'),
-      money: formatMoney(Number(raw.total_cents) || 0, { currency: order.currency }),
-    };
+  const lines = orderLinesBlock(order, locale);
+  const receipt = opts.receiptLink || '';
+
+  const rendered = safeRender('order_shipped', {
+    site_title: shop,
+    site_url: siteUrl,
+    order_number: number,
+    customer_name: customerName(order),
+    carrier: carrier || '—',
+    tracking_number: code || '—',
+    tracking: trackingText,
+    order_lines: lines.text,
+    receipt_link: receipt ? `${S.receiptText}: ${receipt}` : '',
+  }, opts.template, {
+    locale,
+    warn: opts.warn,
+    htmlBlocks: {
+      tracking: trackingHtml,
+      order_lines: lines.html,
+      receipt_link: receipt ? buttonHtml(receipt, S.receiptButton) : '',
+    },
   });
-  for (const i of items) lines.push(`  ${i.qty} × ${i.name} — ${i.money}`);
-  if (opts.receiptLink) lines.push('', `Your receipt: ${opts.receiptLink}`);
-  lines.push('', shop);
 
-  const rows = items
-    .map((i) => `<tr><td>${esc(i.qty)} × ${esc(i.name)}</td><td align="right">${esc(i.money)}</td></tr>`)
-    .join('');
-  const html = [
-    `<p>Your order <strong>${esc(number)}</strong> is on its way.</p>`,
-    carrier ? `<p>Carrier: ${esc(carrier)}</p>` : '',
-    code ? `<p>Tracking number: <strong>${esc(code)}</strong></p>` : '',
-    // Only an http(s) URL is ever stored (`safeTrackingUrl`), so this cannot
-    // become a `javascript:` link in a mail client that follows one.
-    url ? `<p><a href="${esc(url)}">Track your parcel</a></p>` : '',
-    `<table cellpadding="6" cellspacing="0" border="0">${rows}</table>`,
-    opts.receiptLink ? `<p><a href="${esc(opts.receiptLink)}">View or print your receipt</a></p>` : '',
-    `<p>${esc(shop)}</p>`,
-  ].filter(Boolean).join('\n');
-
+  const footer = { shop, siteUrl, replyNote: S.replyNote };
   return {
     to,
-    subject: opts.subject?.trim() || `${shop} — order ${number} is on its way`,
-    text: lines.join('\n'),
-    html,
+    subject: headerSafe(opts.subject?.trim() || rendered.subject),
+    text: `${rendered.text}\n\n${emailFooterText(footer)}`,
+    html: emailLayoutHtml({ lang: rendered.locale, ...footer, bodyHtml: rendered.html ?? '' }),
   };
 }
 

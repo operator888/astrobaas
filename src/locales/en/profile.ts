@@ -17,7 +17,7 @@ export const profile = {
 
   'admin.profile.passwordHeading': 'Change password',
   'admin.profile.newPassword': 'New password',
-  'admin.profile.passwordHint': 'At least 8 characters.',
+  'admin.profile.passwordHint': 'At least {min} characters. A long passphrase is best; common passwords, your email address and your recent passwords are refused.',
   'admin.profile.confirmPassword': 'Confirm password',
   'admin.profile.updatePassword': 'Update password',
 
@@ -43,7 +43,7 @@ export const profile = {
   // Browser-side (window.t): no plural support, so nothing here takes a count.
   'admin.profile.saveFailed': 'Save failed: {error}',
   'admin.profile.profileUpdated': 'Profile updated.',
-  'admin.profile.passwordTooShort': 'Password must be at least 8 characters.',
+  'admin.profile.passwordTooShort': 'Password must be at least {min} characters.',
   'admin.profile.passwordMismatch': 'Passwords do not match.',
   'admin.profile.passwordChangeFailed': 'Password change failed: {error}',
   'admin.profile.passwordUpdated': 'Password updated.',

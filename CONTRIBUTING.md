@@ -5,7 +5,7 @@ of work to do and very little process to get in your way.
 
 ## Get the project running locally
 
-Requires **Node 22.12+** (see `.nvmrc`).
+Requires **Node 22.23.4+** (see `.nvmrc`).
 
 ```bash
 git clone https://github.com/operator888/astrobaas.git

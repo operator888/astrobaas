@@ -149,14 +149,23 @@ export interface LxInvoice {
   title?: string; introduction?: string; remark?: string;
 }
 
+/**
+ * Lexware's tax type → this module's tax case. Fails CLOSED: a type this
+ * module cannot book (a §13b construction service the CUSTOMER owes VAT on,
+ * the 0 % photovoltaic rate, anything Lexware adds later) is refused, and the
+ * importer lists the invoice as not imported. Reading it as `domestic` put it
+ * into Kz 81 with a VAT group that carries no VAT.
+ */
 export function mapTaxType(t: string | undefined): TaxTreatment {
   switch (t) {
+    case undefined: case '': case 'net': case 'gross': return 'domestic';
     case 'vatfree': return 'small_business';
     case 'intraCommunitySupply': return 'intra_community_supply';
     case 'externalService13b': return 'reverse_charge_eu';
     case 'thirdPartyCountryService': return 'third_country_service';
     case 'thirdPartyCountryDelivery': return 'export';
-    default: return 'domestic';
+    default:
+      throw new Error(`Lexware tax type "${String(t).slice(0, 40)}" is not supported here — book this invoice by hand (ask the Steuerberater for its Kennzahl)`);
   }
 }
 

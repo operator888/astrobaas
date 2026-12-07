@@ -1071,7 +1071,7 @@ npx astrobaas-mcp        # start the MCP server (configure via env, see above)
 ```
 
 `init` refuses to overwrite an existing `.env` without `--force`. `create`
-refuses a folder that is not empty, and both need Node 22.12+ (`create` stops on
+refuses a folder that is not empty, and both need Node 22.23.4+ (`create` stops on
 an older Node; `init` warns).
 
 ---

@@ -255,7 +255,7 @@ function loginRateCheck(ip: string, email: string): Promise<boolean> {
  * "why is your shop endpoint reachable on non-shops?".
  */
 const COMMERCE_API =
-  /^\/api\/(products|product-categories|product-bulk|brands|coupons|customers|orders|shipping-methods|payments|commerce|invoice-records)(\/|$)/;
+  /^\/api\/(products|product-categories|product-bulk|brands|coupons|customers|orders|shipping-methods|payments|commerce|invoice-records|admin\/invoices)(\/|$)/;
 
 /** Paths the public can read without a session. */
 const PUBLIC_API_GET = [
@@ -909,6 +909,9 @@ const main = defineMiddleware(async (context, next) => {
       ) {
         // Trust the DB for the live role (immediate effect on role change).
         user = { id: dbUser.id, role: dbUser.role };
+        // A switched session (C-141): which admin is really acting. Read from
+        // the SIGNED token, not the switch-back cookie, which can be dropped.
+        if (session.act) locals.switchedBy = session.act;
       }
     } catch {
       // DB unavailable: fail closed (treat as unauthenticated).

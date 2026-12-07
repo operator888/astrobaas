@@ -391,7 +391,9 @@ if (sharp) {
       .withMetadata({
         exif: {
           IFD0: { Copyright: 'Test Shop', Make: 'TestPhone', Model: 'TP-1' },
-          GPS: { GPSLatitudeRef: 'N', GPSLongitudeRef: 'E' },
+          // IFD3 is libvips' name for the GPS IFD. A bare `GPS:` key was never
+          // written (sharp ≤0.35.5 dropped it silently; 0.35.6 rejects it).
+          IFD3: { GPSLatitudeRef: 'N', GPSLongitudeRef: 'E' },
         },
       })
       .jpeg({ quality: 92 })
@@ -399,6 +401,10 @@ if (sharp) {
 
     const before = await sharp(withExif).metadata();
     check('the fixture really has EXIF to remove', !!before.exif && before.exif.length > 0);
+    // The GPSInfo pointer (tag 0x8825), in either byte order: the fixture
+    // really carries a GPS IFD, so the strip below is tested against it.
+    const hasGps = (buf) => !!buf && (buf.includes(Buffer.from([0x88, 0x25])) || buf.includes(Buffer.from([0x25, 0x88])));
+    check('...including a GPS block', hasGps(before.exif));
 
     const res = X.stripImageMetadata(withExif, 'jpeg');
     check('the EXIF segment is removed', res.dropped.includes('APP1'));

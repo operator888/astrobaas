@@ -16,6 +16,21 @@ export const AUDIT = {
   LOGIN_FAILED: 'auth.login.failed',
   LOGIN_THROTTLED: 'auth.login.throttled',
   PASSWORD_RESET: 'auth.password_reset',
+  /**
+   * A password was set or changed by a signed-in person: their own (`via:
+   * 'self'`), another account's by an admin (`via: 'admin'`), or a new
+   * account's first one (`via: 'create'`). The reset-link path keeps
+   * PASSWORD_RESET. Never carries the password or its hash.
+   */
+  PASSWORD_CHANGE: 'auth.password_change',
+  /**
+   * A password was REFUSED by the policy (or refused because the session was
+   * a switched one). Metadata: the path and the problem codes — never the
+   * password. Repeated `reused` refusals are a probe of someone's history.
+   */
+  PASSWORD_REFUSED: 'auth.password_change.refused',
+  /** The password policy was changed; metadata holds the old and new values (not secrets). */
+  PASSWORD_POLICY_UPDATE: 'settings.password_policy.update',
   APIKEY_CREATE: 'apikey.create',
   APIKEY_REVOKE: 'apikey.revoke',
   APIKEY_ROTATE: 'apikey.rotate',

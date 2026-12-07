@@ -1,0 +1,152 @@
+---
+/**
+ * Admin → Invoices: every invoice and credit memo across orders.
+ *
+ * Filters by document date (from / to, inclusive), lifecycle status, kind,
+ * and a search over the document number, the order number and the record id
+ * — the same filter `GET /api/admin/invoices` takes (`parseInvoiceFilter`),
+ * so the CSV link below exports exactly the list on screen.
+ *
+ * Read-only here: a record is changed on its order (Orders → the order's
+ * Invoices section), where the verbs live.
+ */
+import AdminLayout from '../../layouts/AdminLayout.astro';
+import { LocalDB } from '../../lib/localdb';
+import { canOpenAdminPage } from '../../lib/admin-access';
+import { formatMoney } from '../../lib/money-format';
+import { loadInvoiceRows, parseInvoiceFilter } from '../../lib/commerce/invoice-list';
+import { INVOICE_LIFECYCLES } from '../../lib/commerce/invoice-records-rules';
+
+await LocalDB.init();
+const user = Astro.locals.user;
+if (!canOpenAdminPage('/admin/invoices', user?.role)) return Astro.redirect('/admin');
+const t = Astro.locals.t;
+
+const params = Astro.url.searchParams;
+const parsed = parseInvoiceFilter(params);
+const filter = parsed.ok ? parsed.filter : {};
+const rows = await loadInvoiceRows(filter);
+const PAGE = 100;
+const page = Math.max(1, Number.parseInt(params.get('page') ?? '1', 10) || 1);
+const shown = rows.slice((page - 1) * PAGE, page * PAGE);
+const pages = Math.max(1, Math.ceil(rows.length / PAGE));
+
+const csvParams = new URLSearchParams();
+for (const k of ['status', 'kind', 'from', 'to', 'q']) {
+  const v = params.get(k);
+  if (v) csvParams.set(k, v);
+}
+csvParams.set('format', 'csv');
+const csvHref = `/api/admin/invoices?${csvParams.toString()}`;
+const pageHref = (n: number) => {
+  const p = new URLSearchParams(params);
+  p.set('page', String(n));
+  return `/admin/invoices?${p.toString()}`;
+};
+
+const statusLabel: Record<string, string> = {
+  draft: t('admin.invoices.statusDraft'),
+  issued: t('admin.invoices.statusIssued'),
+  paid: t('admin.invoices.statusPaid'),
+  cancelled: t('admin.invoices.statusCancelled'),
+  failed: t('admin.invoices.statusFailed'),
+};
+const statusClass: Record<string, string> = {
+  draft: 'bg-gray-100 text-gray-700',
+  issued: 'bg-blue-100 text-blue-800',
+  paid: 'bg-green-100 text-green-800',
+  cancelled: 'bg-gray-200 text-gray-500',
+  failed: 'bg-red-100 text-red-800',
+};
+const money = (c: number, cur: string, kind: string) => formatMoney(kind === 'credit_memo' ? -c : c, { currency: cur });
+---
+<AdminLayout title={t('admin.nav.invoices')}>
+  <div class="max-w-7xl mx-auto">
+    <div class="flex items-center justify-between flex-wrap gap-3 mb-6">
+      <h1 class="text-2xl font-bold text-gray-900">{t('admin.nav.invoices')}</h1>
+      <a id="invoices-csv" href={csvHref} class="px-3 py-2 text-sm border border-gray-300 rounded-lg hover:bg-gray-50">{t('admin.invoices.exportCsv')}</a>
+    </div>
+
+    <form method="get" class="bg-white rounded-lg shadow-sm border border-gray-200 p-4 mb-6 grid grid-cols-2 md:grid-cols-6 gap-3 items-end" id="invoices-filter">
+      <label class="text-sm">
+        <span class="block text-gray-600 mb-1">{t('admin.invoices.filterFrom')}</span>
+        <input type="date" name="from" value={params.get('from') ?? ''} class="w-full px-2 py-1.5 border border-gray-300 rounded-lg" />
+      </label>
+      <label class="text-sm">
+        <span class="block text-gray-600 mb-1">{t('admin.invoices.filterTo')}</span>
+        <input type="date" name="to" value={params.get('to') ?? ''} class="w-full px-2 py-1.5 border border-gray-300 rounded-lg" />
+      </label>
+      <label class="text-sm">
+        <span class="block text-gray-600 mb-1">{t('admin.invoices.filterStatus')}</span>
+        <select name="status" class="w-full px-2 py-1.5 border border-gray-300 rounded-lg">
+          <option value="">{t('admin.invoices.filterAny')}</option>
+          {INVOICE_LIFECYCLES.map((s) => <option value={s} selected={params.get('status') === s}>{statusLabel[s]}</option>)}
+        </select>
+      </label>
+      <label class="text-sm">
+        <span class="block text-gray-600 mb-1">{t('admin.invoices.filterKind')}</span>
+        <select name="kind" class="w-full px-2 py-1.5 border border-gray-300 rounded-lg">
+          <option value="">{t('admin.invoices.filterAny')}</option>
+          <option value="invoice" selected={params.get('kind') === 'invoice'}>{t('admin.invoices.kindInvoice')}</option>
+          <option value="credit_memo" selected={params.get('kind') === 'credit_memo'}>{t('admin.invoices.kindMemo')}</option>
+        </select>
+      </label>
+      <label class="text-sm">
+        <span class="block text-gray-600 mb-1">{t('admin.invoices.filterSearch')}</span>
+        <input type="search" name="q" value={params.get('q') ?? ''} placeholder="INV-2026-… / OG-…" class="w-full px-2 py-1.5 border border-gray-300 rounded-lg" />
+      </label>
+      <button type="submit" class="px-3 py-2 bg-blue-600 text-white text-sm rounded-lg hover:bg-blue-700">{t('admin.invoices.filterApply')}</button>
+    </form>
+
+    {!parsed.ok && <p class="text-sm text-red-700 mb-4" role="alert">{parsed.error}</p>}
+
+    <p class="text-sm text-gray-500 mb-2" id="invoices-count">{t('admin.invoices.count', { n: rows.length })}</p>
+    <div class="bg-white rounded-lg shadow-sm border border-gray-200 overflow-x-auto">
+      <table class="min-w-full text-sm" id="invoices-table">
+        <thead class="bg-gray-50 text-gray-600 text-left">
+          <tr>
+            <th class="px-3 py-2">{t('admin.invoices.colNumber')}</th>
+            <th class="px-3 py-2">{t('admin.invoices.colDate')}</th>
+            <th class="px-3 py-2">{t('admin.invoices.colStatus')}</th>
+            <th class="px-3 py-2">{t('admin.invoices.colOrder')}</th>
+            <th class="px-3 py-2">{t('admin.invoices.colBuyer')}</th>
+            <th class="px-3 py-2 text-right">{t('admin.invoices.colTotal')}</th>
+            <th class="px-3 py-2">{t('admin.invoices.colDue')}</th>
+            <th class="px-3 py-2"></th>
+          </tr>
+        </thead>
+        <tbody>
+          {shown.length === 0 && (
+            <tr><td colspan="8" class="px-3 py-6 text-center text-gray-400">{t('admin.invoices.listEmpty')}</td></tr>
+          )}
+          {shown.map((r) => (
+            <tr class="border-t border-gray-100" data-record={r.id} data-status={r.invoice_status}>
+              <td class="px-3 py-2 font-mono">
+                {r.number ?? <span class="text-gray-400">{r.id.slice(r.id.lastIndexOf('.') + 1)}</span>}
+                <span class="block text-xs text-gray-400 font-sans">{r.kind === 'invoice' ? t('admin.invoices.kindInvoice') : t('admin.invoices.kindMemo')}{r.credits ? ` · ${t('admin.invoices.credits', { id: r.credits })}` : ''}</span>
+              </td>
+              <td class="px-3 py-2 whitespace-nowrap">{r.date}</td>
+              <td class="px-3 py-2"><span class={`px-2 py-0.5 rounded-full text-xs ${statusClass[r.invoice_status]}`}>{statusLabel[r.invoice_status]}</span></td>
+              <td class="px-3 py-2"><a class="text-blue-600 hover:underline" href={`/admin/orders#order-${encodeURIComponent(r.order_id)}`}>{r.order_number}</a></td>
+              <td class="px-3 py-2">{r.buyer}{r.buyer_tax_id && <span class="block text-xs text-gray-400">{r.buyer_tax_id}</span>}</td>
+              <td class="px-3 py-2 text-right whitespace-nowrap">{money(r.total_cents, r.currency, r.kind)}</td>
+              <td class="px-3 py-2 whitespace-nowrap">{r.due_at ?? ''}</td>
+              <td class="px-3 py-2 whitespace-nowrap text-xs">
+                <a class="text-blue-600 hover:underline" href={`/api/invoice-records/${encodeURIComponent(r.id)}/pdf`} target="_blank" rel="noopener">{t('admin.invoices.pdf')}</a>
+                {' · '}
+                <a class="text-blue-600 hover:underline" href={`/invoices/${encodeURIComponent(r.id)}/print`} target="_blank" rel="noopener">{t('admin.invoices.print')}</a>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+    {pages > 1 && (
+      <nav class="flex gap-2 mt-4 text-sm" aria-label="pages">
+        {page > 1 && <a class="px-3 py-1 border rounded-lg" href={pageHref(page - 1)}>←</a>}
+        <span class="px-3 py-1 text-gray-500">{page} / {pages}</span>
+        {page < pages && <a class="px-3 py-1 border rounded-lg" href={pageHref(page + 1)}>→</a>}
+      </nav>
+    )}
+  </div>
+</AdminLayout>

@@ -1,80 +1,177 @@
 ---
 /**
- * Settings → Invoices: when an order's invoice RECORD is made, the optional
- * internal reference, and which issuer — when more than one is active.
+ * Settings → Invoices: when an order's invoice is made, which issuer, core
+ * NUMBERING (pattern, reset, starting number per series), and the TEMPLATE —
+ * seller details, logo, payment terms and due days, footer, email on issue.
  *
- * The values shown come through `resolveInvoiceSettings`, the resolver the
- * write path reads, so the form shows what will actually happen.
+ * The values shown come through the resolvers the write path reads
+ * (`resolveInvoiceSettings`, `resolveNumbering`, `resolveTemplate`), so the
+ * form shows what will actually happen — including the next number each
+ * series will hand out.
  */
+import { INVOICE_SETTING_KEYS, resolveInvoiceSettings } from '../../lib/commerce/invoice-records-rules';
 import {
-  INVOICE_SETTING_KEYS, MAX_REFERENCE_FORMAT_LENGTH, resolveInvoiceSettings,
-} from '../../lib/commerce/invoice-records-rules';
+  NUMBERING_KEYS, TEMPLATE_KEYS, MAX_NUMBER_PATTERN_LENGTH, MAX_TERMS_LENGTH, MAX_FOOTER_LENGTH, MAX_DUE_DAYS,
+  counterName, documentYear, formatDocumentNumber, resolveNumbering, resolveShopTimeZone, resolveTemplate, type NumberSeries,
+} from '../../lib/commerce/invoice-numbering';
 import { registeredInvoiceIssuers, issuerChain } from '../../lib/commerce/invoice-records';
+import { LocalDB } from '../../lib/localdb';
 
 interface Props {
   settings: Record<string, unknown>;
 }
 const { settings } = Astro.props;
+const t = Astro.locals.t;
 const values = resolveInvoiceSettings(settings);
+const numbering = resolveNumbering(settings);
+const template = resolveTemplate(settings);
 const issuers = registeredInvoiceIssuers(settings);
 const chain = issuerChain(values, issuers);
 const K = INVOICE_SETTING_KEYS;
+const N = NUMBERING_KEYS;
+const T = TEMPLATE_KEYS;
+const str = (k: string) => (typeof settings[k] === 'string' ? (settings[k] as string) : '');
+const year = documentYear(new Date().toISOString(), resolveShopTimeZone(settings));
+const nextOf = async (series: NumberSeries) => {
+  const used = await LocalDB.peekSequence(counterName(numbering, series, year));
+  return formatDocumentNumber(numbering.patterns[series], Math.max(used + 1, numbering.starts[series]), year);
+};
+const nextInvoice = await nextOf('invoice');
+const nextMemo = await nextOf('credit_memo');
 ---
 <div id="set-invoices" class="scroll-mt-20">
   <form id="invoices-form" class="bg-white rounded-lg shadow-sm border border-gray-200 p-6 mb-8 space-y-6">
     <div>
       <h2 class="text-lg font-semibold text-gray-900">Invoices</h2>
       <p class="text-sm text-gray-500 mt-1">
-        Every order gets a frozen <strong>invoice record</strong> — its lines, the VAT per rate, the seller and
-        the buyer with their VAT ID — and every refund a <strong>credit memo</strong> against it. They are
-        records, not tax documents: AstroBaaS is not a fiscal device. The legal document is issued by an
-        issuer plugin (a myDATA provider, a Peppol access point, your POS), and its number is the only
-        document number a record ever carries.
+        Every order gets an <strong>invoice</strong> — its lines, the VAT per rate, the seller and the buyer with
+        their VAT ID, frozen — and every refund a <strong>credit memo</strong> against it. Each document has ONE
+        number: an issuer plugin's (a myDATA provider, the finance module, a Peppol access point) when one handles
+        it, otherwise the shop's own gapless series below. AstroBaaS never reports to a tax authority itself.
       </p>
     </div>
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-6">
+
+    <fieldset class="grid grid-cols-1 sm:grid-cols-2 gap-6">
+      <legend class="text-sm font-semibold text-gray-800 mb-2">When and who</legend>
       <div>
-        <label class="block text-sm font-medium text-gray-700 mb-1" for={K.recordOn}>Create the record when</label>
+        <label class="block text-sm font-medium text-gray-700 mb-1" for={K.recordOn}>Create the invoice when</label>
         <select id={K.recordOn} name={K.recordOn} class="w-full px-3 py-2 border border-gray-300 rounded-lg">
           <option value="paid" selected={values.recordOn === 'paid'}>the order is paid (or completed)</option>
           <option value="shipped" selected={values.recordOn === 'shipped'}>the order is shipped (or completed)</option>
           <option value="manual" selected={values.recordOn === 'manual'}>only when I create it</option>
         </select>
-        <p class="text-xs text-gray-500 mt-1">
-          Default: paid. A bank-transfer or cash-on-delivery order counts as paid once you mark it completed.
-        </p>
+        <p class="text-xs text-gray-500 mt-1">Default: paid. Partial invoices (some lines) are made by hand on the order.</p>
       </div>
       <div>
-        <label class="block text-sm font-medium text-gray-700 mb-1" for={K.referenceFormat}>Internal reference (optional)</label>
-        <input id={K.referenceFormat} name={K.referenceFormat} type="text" maxlength={MAX_REFERENCE_FORMAT_LENGTH}
-          value={values.referenceFormat ?? ''} placeholder="REF-{year}-{n}"
-          class="w-full px-3 py-2 border border-gray-300 rounded-lg font-mono" />
-        <p class="text-xs text-gray-500 mt-1">
-          A plain running number for your own bookkeeping, used only while no issuer is set up. It is printed
-          as an internal reference, <em>never</em> as an invoice number. Must contain <code>{'{n}'}</code>;
-          <code>{'{year}'}</code> is optional. Leave empty to switch it off.
-        </p>
-      </div>
-      <div class="sm:col-span-2">
         <label class="block text-sm font-medium text-gray-700 mb-1" for={K.issuer}>Issuer</label>
         <select id={K.issuer} name={K.issuer} class="w-full px-3 py-2 border border-gray-300 rounded-lg">
           <option value="" selected={!values.issuerId}>
-            {issuers.length === 0 ? 'None installed — records are not tax documents' : 'Automatic (the only active one)'}
+            {issuers.length === 0 ? 'None installed — the shop numbers its own invoices' : 'Automatic (the only active one)'}
           </option>
           {issuers.map((i) => <option value={i.id} selected={values.issuerId === i.id}>{i.label}</option>)}
         </select>
         <p class="text-xs text-gray-500 mt-1" id="invoice-issuer-status">
-          {chain.kind === 'chain' && `Records are issued through ${chain.issuers[0].label}.`}
+          {chain.kind === 'chain' && `Invoices are issued through ${chain.issuers[0].label}, and carry its number.`}
           {chain.kind === 'chain' && chain.issuers.length > 1
-            && ` When it declines a record ("not mine"), it goes to ${chain.issuers.slice(1).map((i) => i.label).join(', then ')}.`}
+            && ` When it declines one ("not mine"), it goes to ${chain.issuers.slice(1).map((i) => i.label).join(', then ')}.`}
           {chain.kind === 'problem' && chain.message}
-          {chain.kind === 'none' && 'No issuer plugin is active. Records and their PDFs say plainly that they are not tax documents.'}
+          {chain.kind === 'none' && 'No issuer plugin is active: invoices take the shop\'s own number below.'}
           {' '}One issuer per record, so nothing is ever reported twice: only a decline passes a record on, never a
-          failure. A record every issuer declines gets your internal reference, as with no issuer. Mark a record
-          "issued elsewhere" on the order when your POS already issued it.
+          failure. A record every issuer declines takes the shop's own number. Mark a record "issued elsewhere" on
+          the order when your POS already issued it.
         </p>
       </div>
-    </div>
+    </fieldset>
+
+    <fieldset class="grid grid-cols-1 sm:grid-cols-2 gap-6 border-t border-gray-100 pt-4">
+      <legend class="text-sm font-semibold text-gray-800 mb-2">Numbering</legend>
+      <div class="sm:col-span-2">
+        <label class="block text-sm font-medium text-gray-700 mb-1" for={N.mode}>The shop's own numbers</label>
+        <select id={N.mode} name={N.mode} class="w-full px-3 py-2 border border-gray-300 rounded-lg">
+          <option value="core" selected={numbering.mode === 'core'}>On — number every invoice no issuer handles</option>
+          <option value="off" selected={numbering.mode === 'off'}>Off — records only, "not a tax document", no number</option>
+        </select>
+        <p class="text-xs text-gray-500 mt-1">
+          Turn it off only where software may not number invoices itself (in Greece a ΦΗΜ or a licensed provider
+          issues them): there, install the provider's issuer instead. Numbers are gapless and never reused; a
+          cancelled invoice keeps its number and is cancelled by a credit memo.
+        </p>
+        <p id="invoice-fiscal-issuer-note" class="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1 mt-2">{t('admin.invoices.fiscalIssuerNote')}</p>
+      </div>
+      <div>
+        <label class="block text-sm font-medium text-gray-700 mb-1" for={N.invoicePattern}>Invoice number pattern</label>
+        <input id={N.invoicePattern} name={N.invoicePattern} type="text" maxlength={MAX_NUMBER_PATTERN_LENGTH}
+          value={str(N.invoicePattern) || numbering.patterns.invoice} class="w-full px-3 py-2 border border-gray-300 rounded-lg font-mono" />
+        <p class="text-xs text-gray-500 mt-1">Next: <code id="invoice-next-number">{nextInvoice}</code></p>
+      </div>
+      <div>
+        <label class="block text-sm font-medium text-gray-700 mb-1" for={N.memoPattern}>Credit memo number pattern</label>
+        <input id={N.memoPattern} name={N.memoPattern} type="text" maxlength={MAX_NUMBER_PATTERN_LENGTH}
+          value={str(N.memoPattern) || numbering.patterns.credit_memo} class="w-full px-3 py-2 border border-gray-300 rounded-lg font-mono" />
+        <p class="text-xs text-gray-500 mt-1">Next: <code id="memo-next-number">{nextMemo}</code></p>
+      </div>
+      <div>
+        <label class="block text-sm font-medium text-gray-700 mb-1" for={N.invoiceStart}>First invoice number</label>
+        <input id={N.invoiceStart} name={N.invoiceStart} type="number" min="1" value={String(numbering.starts.invoice)} class="w-full px-3 py-2 border border-gray-300 rounded-lg" />
+      </div>
+      <div>
+        <label class="block text-sm font-medium text-gray-700 mb-1" for={N.memoStart}>First credit memo number</label>
+        <input id={N.memoStart} name={N.memoStart} type="number" min="1" value={String(numbering.starts.credit_memo)} class="w-full px-3 py-2 border border-gray-300 rounded-lg" />
+      </div>
+      <div class="sm:col-span-2">
+        <label class="block text-sm font-medium text-gray-700 mb-1" for={N.reset}>Start again each year</label>
+        <select id={N.reset} name={N.reset} class="w-full px-3 py-2 border border-gray-300 rounded-lg">
+          <option value="yearly" selected={numbering.reset === 'yearly'}>Yearly (only for a pattern with {'{YYYY}'})</option>
+          <option value="never" selected={numbering.reset === 'never'}>Never</option>
+        </select>
+        <p class="text-xs text-gray-500 mt-1">
+          <code>{'{YYYY}'}</code> is the year the document was finalised in the shop's timezone (Settings → Shop), <code>{'{SEQ}'}</code> the number, <code>{'{SEQ:5}'}</code> the number in 5 digits.
+          The first number is the lowest a series hands out: raising it skips ahead, lowering it never reuses one.
+        </p>
+      </div>
+    </fieldset>
+
+    <fieldset class="grid grid-cols-1 sm:grid-cols-2 gap-6 border-t border-gray-100 pt-4">
+      <legend class="text-sm font-semibold text-gray-800 mb-2">Template</legend>
+      <div class="sm:col-span-2 text-sm" id="invoice-seller">
+        <span class="block font-medium text-gray-700 mb-1">Seller</span>
+        <span class="block">{str('trader_legal_name') || str('site_title') || '—'}</span>
+        <span class="block text-gray-600">{str('trader_address') || '—'}</span>
+        <p class="text-xs text-gray-500 mt-1">
+          The name and address are the trader details under <a class="text-blue-600 underline" href="#withdrawal-form">Right of withdrawal</a>
+          — one place, so the receipt, the withdrawal notice and the invoice can never disagree.
+        </p>
+      </div>
+      <div>
+        <label class="block text-sm font-medium text-gray-700 mb-1" for="invoice-seller-vat">Seller VAT ID</label>
+        <input id="invoice-seller-vat" name="trader_vat_number" type="text" maxlength="40" value={str('trader_vat_number')} class="w-full px-3 py-2 border border-gray-300 rounded-lg" />
+      </div>
+      <div class="sm:col-span-2">
+        <label class="block text-sm font-medium text-gray-700 mb-1" for={T.logo}>Logo (from the media library)</label>
+        <input id={T.logo} name={T.logo} type="text" maxlength="500" value={template.logo} placeholder="/uploads/2026/10/logo.png" class="w-full px-3 py-2 border border-gray-300 rounded-lg font-mono" />
+      </div>
+      <div>
+        <label class="block text-sm font-medium text-gray-700 mb-1" for={T.dueDays}>Days until due</label>
+        <input id={T.dueDays} name={T.dueDays} type="number" min="0" max={MAX_DUE_DAYS} value={String(template.dueDays)} class="w-full px-3 py-2 border border-gray-300 rounded-lg" />
+      </div>
+      <div class="flex items-center gap-2 pt-6">
+        <input id={T.emailOnIssue} name={T.emailOnIssue} type="checkbox" checked={template.emailOnIssue} class="rounded" />
+        <label class="text-sm text-gray-700" for={T.emailOnIssue}>Email each invoice and credit memo to the buyer when it is issued</label>
+      </div>
+      <div class="sm:col-span-2">
+        <label class="block text-sm font-medium text-gray-700 mb-1" for={T.paymentTerms}>Payment terms</label>
+        <textarea id={T.paymentTerms} name={T.paymentTerms} rows="3" maxlength={MAX_TERMS_LENGTH} class="w-full px-3 py-2 border border-gray-300 rounded-lg">{template.paymentTerms}</textarea>
+      </div>
+      <div class="sm:col-span-2">
+        <label class="block text-sm font-medium text-gray-700 mb-1" for={T.footer}>Footer</label>
+        <textarea id={T.footer} name={T.footer} rows="3" maxlength={MAX_FOOTER_LENGTH} class="w-full px-3 py-2 border border-gray-300 rounded-lg">{template.footer}</textarea>
+        <p class="text-xs text-gray-500 mt-1">
+          Changes apply to documents issued from now on. An issued invoice's PDF is archived once and never re-rendered.
+          The language follows the shop's default language.
+        </p>
+      </div>
+    </fieldset>
+
     <div class="flex items-center gap-3">
       <button type="submit" class="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700">Save invoice settings</button>
       <span id="invoices-form-status" class="text-sm" role="status"></span>
@@ -92,7 +189,11 @@ const K = INVOICE_SETTING_KEYS;
     // Every named control, read by NAME: a control added to the markup is
     // saved without a second list to forget it in.
     const payload = {};
-    for (const el of form.querySelectorAll('[name]')) payload[el.name] = el.value.trim();
+    for (const el of form.querySelectorAll('[name]')) {
+      if (el.type === 'checkbox') payload[el.name] = el.checked;
+      else if (el.type === 'number') payload[el.name] = el.value.trim() === '' ? '' : Number(el.value);
+      else payload[el.name] = el.value.trim();
+    }
     const res = await api.post('/api/settings/update', payload);
     status.textContent = res.ok ? 'Invoice settings saved.' : `Save failed: ${res.error}`;
     status.className = res.ok ? 'text-sm text-green-600' : 'text-sm text-red-600';

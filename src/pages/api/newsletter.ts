@@ -5,7 +5,8 @@ import { validate } from '../../lib/validate';
 import { publicSubmissionGate } from '../../lib/public-submission';
 import { makeConfirmToken, confirmUrl, confirmEmail } from '../../lib/newsletter-confirm';
 import { sendEmail, emailChannelActive } from '../../lib/email';
-import { emailTemplateKey } from '../../lib/email-templates';
+import { emailTemplateKey, storedTemplateValue } from '../../lib/email-templates';
+import { resolveEmailLocale, EMAIL_LOCALE_SETTING } from '../../lib/email-locale';
 import { allowRecipient, NEWSLETTER_CONFIRM_BUDGET } from '../../lib/recipient-throttle';
 import { DEFAULT_NEWSLETTER_CONSENT, textHash } from '../../lib/consent-ledger';
 
@@ -77,7 +78,13 @@ export const POST: APIRoute = async ({ request, locals }) => {
 
     // The operator's template override (C-112), read here because this is the
     // layer with a database — `confirmEmail` stays pure.
-    const tpl = (await LocalDB.getSetting(emailTemplateKey('newsletter_confirm')))?.value;
+    // Per email language: the row for it, and the pre-language row for the
+    // default language (see storedTemplateValue).
+    const emailLocale = resolveEmailLocale({ [EMAIL_LOCALE_SETTING]: (await LocalDB.getSetting(EMAIL_LOCALE_SETTING))?.value });
+    const tpl = storedTemplateValue('newsletter_confirm', emailLocale, {
+      [emailTemplateKey('newsletter_confirm', emailLocale)]: (await LocalDB.getSetting(emailTemplateKey('newsletter_confirm', emailLocale)))?.value,
+      [emailTemplateKey('newsletter_confirm')]: (await LocalDB.getSetting(emailTemplateKey('newsletter_confirm')))?.value,
+    });
 
     // PER RECIPIENT, after the per-IP gate. The gate protects the shop from one
     // client; this protects the person whose address was typed. Without it, any
@@ -95,6 +102,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
         confirmUrl(origin, makeConfirmToken(email, consent)),
         typeof siteTitle === 'string' ? siteTitle : undefined,
         tpl,
+        emailLocale,
       )).catch((err) => {
         console.error('Newsletter confirmation email failed:', err instanceof Error ? err.message : err);
       });

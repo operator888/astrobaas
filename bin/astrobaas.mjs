@@ -71,7 +71,7 @@ function withSecret(body, secret) {
  */
 function minNode() {
   const m = String(readPkg().engines?.node ?? '').match(/(\d+)\.(\d+)(?:\.(\d+))?/);
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)] : [22, 12, 0];
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)] : [22, 23, 4];
 }
 
 function nodeTooOld() {

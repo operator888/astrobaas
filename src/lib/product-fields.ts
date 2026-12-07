@@ -325,7 +325,12 @@ export function normalizeDownloads(v: unknown): ProductDownload[] {
     if (!isOwnMedia && !isPrivate && !/^https:\/\//i.test(url)) continue;
     if (names.has(name)) continue;
     names.add(name);
-    out.push({ name, url });
+    // A size is kept when it is a whole, non-negative number of bytes. For a
+    // private file or own media the server measures it anyway
+    // (withDownloadSizes in commerce/download-entitlements.ts) and the
+    // measurement wins; for an https file the supplied figure is all there is.
+    const size = typeof d.size_bytes === 'number' ? d.size_bytes : (typeof d.size_bytes === 'string' && /^\d+$/.test(d.size_bytes) ? Number(d.size_bytes) : NaN);
+    out.push(Number.isSafeInteger(size) && size >= 0 ? { name, url, size_bytes: size } : { name, url });
   }
   return out;
 }
@@ -978,8 +983,14 @@ export function projectProductForReader<T extends { custom?: Record<string, unkn
   // url off GET /api/products and fetch it. A storefront may still say what
   // is included, so the NAMES stay.
   if (Array.isArray(downloads)) {
-    (out as { downloads?: unknown }).downloads = downloads
-      .map((d) => ({ name: String((d as { name?: unknown })?.name ?? 'Download') }));
+    // The size is kept: "PDF, 2 MB" is a fact about the product, not a key to it.
+    (out as { downloads?: unknown }).downloads = downloads.map((d) => {
+      const size = (d as { size_bytes?: unknown })?.size_bytes;
+      return {
+        name: String((d as { name?: unknown })?.name ?? 'Download'),
+        ...(typeof size === 'number' && Number.isFinite(size) ? { size_bytes: size } : {}),
+      };
+    });
   }
   return out;
 }

@@ -69,7 +69,9 @@ export const POST: APIRoute = async ({ request, locals, cookies }) => {
     const me = await LocalDB.getUser(locals.user.id);
     if (!me) return ApiResponseBuilder.unauthorized();
 
-    const session = signSession({ uid: target.id, role: target.role, sv: target.session_version ?? 0 });
+    // `act` marks the token as a switched one, inside the signature, so the
+    // password routes can refuse it even if the switch-back cookie is deleted.
+    const session = signSession({ uid: target.id, role: target.role, sv: target.session_version ?? 0, act: me.id });
     // The way back is signed with OUR identity and session version, so the
     // return trip re-checks this admin's account exactly as a login would —
     // AND with the id being impersonated, so the token is only honoured for the

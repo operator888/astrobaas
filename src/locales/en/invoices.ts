@@ -1,14 +1,15 @@
 /**
  * en — admin.invoices.*
  *
- * The invoice and credit-memo RECORDS shown on each order, and Settings →
- * Invoices. "Record", never "invoice", wherever no issuer issued it: AstroBaaS
- * is not a fiscal device, and the internal reference is not an invoice number.
+ * The invoices and credit memos shown on each order, Admin → Invoices, and
+ * Settings → Invoices. A document is an "invoice" once it has a number (its
+ * issuer's, or the shop's own); the legacy internal reference is still
+ * labelled as not an invoice number.
  */
 export const invoices = {
-  'admin.invoices.heading': 'Invoice records',
+  'admin.invoices.heading': 'Invoices',
   'admin.invoices.none': 'No invoice record yet.',
-  'admin.invoices.kindInvoice': 'Invoice record',
+  'admin.invoices.kindInvoice': 'Invoice',
   'admin.invoices.kindMemo': 'Credit memo',
   'admin.invoices.stateDraft': 'Draft',
   'admin.invoices.stateFinal': 'Final',
@@ -40,6 +41,48 @@ export const invoices = {
   'admin.invoices.retryExhausted': 'Automatic retries used up; send it again by hand.',
   'admin.invoices.issuedLate': 'confirmed late',
   'admin.invoices.failed': 'Could not update the invoice records.',
+  'admin.invoices.statusDraft': 'Draft',
+  'admin.invoices.statusIssued': 'Issued',
+  'admin.invoices.statusPaid': 'Paid',
+  'admin.invoices.statusCancelled': 'Cancelled',
+  'admin.invoices.statusFailed': 'Failed',
+  'admin.invoices.exportCsv': 'Export CSV',
+  'admin.invoices.filterFrom': 'From',
+  'admin.invoices.filterTo': 'To',
+  'admin.invoices.filterStatus': 'Status',
+  'admin.invoices.filterKind': 'Type',
+  'admin.invoices.filterAny': 'Any',
+  'admin.invoices.filterSearch': 'Number or order',
+  'admin.invoices.filterApply': 'Filter',
+  'admin.invoices.count': '{n} documents',
+  'admin.invoices.colNumber': 'Number',
+  'admin.invoices.colDate': 'Date',
+  'admin.invoices.colStatus': 'Status',
+  'admin.invoices.colOrder': 'Order',
+  'admin.invoices.colBuyer': 'Buyer',
+  'admin.invoices.colTotal': 'Total',
+  'admin.invoices.colDue': 'Due',
+  'admin.invoices.listEmpty': 'No invoices match.',
+  'admin.invoices.print': 'Print',
+  'admin.invoices.thermal': '80 mm',
+  'admin.invoices.partial': 'Invoice part of the order…',
+  'admin.invoices.partialOf': 'of {qty}:',
+  'admin.invoices.partialShipping': 'Include the delivery charge',
+  'admin.invoices.partialCreate': 'Create final partial invoice',
+  'admin.invoices.due': 'due {date}',
+  'admin.invoices.paidOn': 'paid {date}',
+  'admin.invoices.archiveFailed': 'The PDF could not be made: {reason}',
+  'admin.invoices.sentTo': 'sent to {to} on {date}',
+  'admin.invoices.email': 'Email to buyer',
+  'admin.invoices.emailConfirm': 'Email this document to the buyer, with the PDF attached?',
+  'admin.invoices.markPaid': 'Mark paid',
+  'admin.invoices.archiveAgain': 'Make the PDF again',
+  'admin.invoices.cancelFinal': 'Cancel invoice',
+  'admin.invoices.cancelFinalConfirm': 'Cancel this invoice? It keeps its number; a credit memo cancels it. No money is refunded.',
+  'admin.invoices.memoMissing': 'Refund {refund} ({amount}) has no credit memo yet.',
+  'admin.invoices.memoMake': 'Make it now',
+  'admin.invoices.coreNumbering': 'No issuer is set up: invoices take the shop\'s own number.',
+  'admin.invoices.fiscalIssuerNote': 'Where a fiscal authority requires an approved issuer (for example a myDATA provider in Greece), that issuer\'s document is the legal invoice. Keep the shop\'s own numbering off there, or install the issuer\'s plugin.',
 };
 
 export default invoices;

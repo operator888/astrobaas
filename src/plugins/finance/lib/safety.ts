@@ -76,6 +76,18 @@ export async function integrityReport(fin: Finance): Promise<IntegrityReport> {
     else if (d.number !== num) err('numbers', `Number ${num} points to a document that now carries ${d.number ?? 'no number'}.`, num);
   }
 
+  // One number, one document. The registry keeps ONE document per number,
+  // so a number issued twice (two processes, a restored backup merged with
+  // newer data) is only visible on the documents themselves.
+  const holders = new Map<string, FinanceDocument[]>();
+  for (const d of docs) {
+    if (!d.number || d.status === 'draft') continue;
+    holders.set(d.number, [...(holders.get(d.number) ?? []), d]);
+  }
+  for (const [num, list] of holders) {
+    if (list.length > 1) err('numbers', `Number ${num} is carried by ${list.length} documents (${list.map((d) => d.id).join(', ')}) — a number must never be issued twice.`, num);
+  }
+
   // Gap-free numbering per series (only numbers this app issued).
   const series = new Map<string, number[]>();
   for (const d of docs) {

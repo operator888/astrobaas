@@ -2,7 +2,8 @@ import type { APIRoute } from 'astro';
 import { LocalDB } from '../../../lib/localdb';
 import { ApiResponseBuilder } from '../../../lib/api-response';
 import { validate } from '../../../lib/validate';
-import { hashPassword, readResetTokenUid, verifyResetToken } from '../../../lib/auth';
+import { readResetTokenUid, verifyResetToken } from '../../../lib/auth';
+import { checkNewPassword, passwordFields, passwordPolicyRefusal, auditPasswordRefusal } from '../../../lib/password-change';
 import { recordAudit, AUDIT } from '../../../lib/audit';
 
 // Public. Complete a password reset with a token from the email. On success the
@@ -15,7 +16,8 @@ export const POST: APIRoute = async ({ request, locals }) => {
     const body = await request.json().catch(() => null);
     const result = validate<{ token: string; password: string }>(body, {
       token: { type: 'string', min: 1, max: 2000 },
-      password: { type: 'string', min: 8, max: 200 },
+      // Length is the password policy's call; this only bounds the payload.
+      password: { type: 'string', min: 1, max: 200 },
     });
     if (!result.ok) return ApiResponseBuilder.validationError('Invalid payload', result.errors);
 
@@ -26,10 +28,25 @@ export const POST: APIRoute = async ({ request, locals }) => {
     const user = await LocalDB.getUser(uid);
     if (!user || !verifyResetToken(result.value.token, user)) return invalid();
 
-    const { hash, salt } = await hashPassword(result.value.password);
+    // The password policy, reuse included: this is the account's owner
+    // choosing (they hold the emailed link). Checked AFTER the token, so the
+    // policy — and above all the reuse check — answers nobody without one.
+    const { policy, problems } = await checkNewPassword({
+      password: result.value.password,
+      user,
+      checkReuse: true,
+    });
+    if (problems.length > 0) {
+      // The token stays valid after a refusal (the password did not change),
+      // so a link holder may try again — reuse is only answered for an
+      // otherwise-acceptable password, and only reuseCheckLimit() times per
+      // window (lib/password-change.ts). Every refusal is in the audit log.
+      auditPasswordRefusal({ actor: uid, target: user.email, ip: locals.ip, via: 'reset', problems });
+      return passwordPolicyRefusal(problems);
+    }
+
     const updated = await LocalDB.updateUser(uid, {
-      password_hash: hash,
-      password_salt: salt,
+      ...(await passwordFields(user, result.value.password, policy)),
       // Revoke all outstanding sessions for this user.
       session_version: (user.session_version ?? 0) + 1,
     });

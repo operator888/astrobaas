@@ -869,9 +869,9 @@ function check(name, cond) {
     ...over,
   });
 
-  const unpaid = buildSaleNotification(order(), { siteTitle: 'Οπτική Γωνία' });
+  const unpaid = buildSaleNotification(order(), { siteTitle: 'Example Shop' });
   check('the subject carries the amount', unpaid.subject.includes('€89.00'));
-  check('and the shop name', unpaid.subject.includes('Οπτική Γωνία'));
+  check('and the shop name', unpaid.subject.includes('Example Shop'));
   // The distinction a shop owner acts on, before opening anything.
   check('an unpaid order says so in the SUBJECT', unpaid.subject.includes('NOT YET PAID'));
   check('and warns in the body against shipping it',

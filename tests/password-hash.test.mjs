@@ -131,12 +131,18 @@ const code = (src) => src.replace(/^\s*\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\/
   // The scan must actually have found the callers it is meant to police.
   for (const f of [
     'src/pages/api/auth/login.ts', 'src/pages/api/auth/forgot.ts', 'src/pages/api/auth/magic-link.ts',
-    'src/pages/api/auth/reset.ts', 'src/pages/api/users/create.ts', 'src/pages/api/users/update.ts',
+    // The three routes that SET a password now hash through the password
+    // policy's one helper (tests/password-policy.test.mjs holds each route to
+    // calling it), so the helper is the caller this scan must see.
+    'src/lib/password-change.ts',
     'src/pages/admin/index.astro', 'scripts/setup.mjs', 'scripts/reset-password.mjs',
   ]) {
     check(`the scan covers ${f}`, callers.has(f.split('/').join(path.sep)));
   }
-  check('the scan found a plausible number of calls', calls >= 12);
+  // 10, not 12: the three password-SETTING routes now share one hashPassword
+  // call in lib/password-change.ts (the password policy). The per-file list
+  // above is what proves coverage; this only catches a scan that found nothing.
+  check('the scan found a plausible number of calls', calls >= 10);
 
   // The synchronous helper has exactly one legitimate caller.
   const syncUsers = files

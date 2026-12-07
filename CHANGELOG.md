@@ -6,6 +6,184 @@ semver yet because the API surface is pre-alpha.
 
 ## [Unreleased]
 
+### Transactional emails: editable bodies per language, Greek and German built-ins, a new layout
+
+- **`email_locale`** (staff-only setting, Admin → Email wording): the language
+  of every transactional email, independent of `SITE_LOCALES` routing. Unset =
+  the site default locale, then English. Money and dates follow it ("25,00 €",
+  "27 Νοεμβρίου 2026" for Greek).
+- **The order confirmation's body is editable**, per language. The operator
+  writes the prose; `{{order_lines}}`, `{{order_totals}}`,
+  `{{payment_instructions}}`, `{{next_step}}`, `{{downloads}}` and
+  `{{receipt_link}}` are code-rendered blocks, so one template yields both the
+  text and the HTML part and a total cannot be retyped. Required:
+  `{{order_number}}`, `{{order_lines}}`, `{{order_totals}}`,
+  `{{payment_instructions}}`.
+- **Same mechanism** for the owner's new-order notice (`sale_notify`), the
+  shipped email (`order_shipped`) and the downloads email (`downloads_ready`).
+  The needs-refund alarm stays built in (not editable), now in three languages.
+- **Per-language storage** `email_template_<id>.<locale>`; render order: the
+  stored template for the email language → its built-in default → built-in
+  English. A stored template that fails validation falls back with a logged
+  warning; nothing on the path throws into checkout.
+- **Built-in wording in en, el and de** for every commerce email, the password
+  reset, sign-in link and newsletter confirmation, in one module
+  (`src/lib/commerce/email-strings.ts`).
+- **New HTML layout** (`src/lib/email-layout.ts`): single column, inline
+  styles only, items and totals tables, a highlighted next-step / payment box,
+  a receipt button, a footer. No images, tracking or external CSS.
+- **Editor**: a language switcher showing which languages are customised,
+  reset to default, a preview (formatted and plain text) against a sample or a
+  real order, and a test send through `deliverEmail`.
+- **API**: `GET /api/email-templates?locale=`, `PUT` and `DELETE` take a
+  `locale`; new `POST /api/email-templates/preview` and
+  `POST /api/email-templates/test` (admin only; test sends 10 per admin per
+  hour). `POST /api/settings/update` validates `email_locale` and any
+  `email_template_*` row. See UPGRADE.md U-23.
+
+### Invoicing, complete: numbered invoices, partial invoicing, archived PDFs, email
+
+Core invoices and credit memos are now documents, not only records.
+
+- **One number per document, gapless.** When no issuer plugin claims an
+  invoice or credit memo, core numbers it from its own series — pattern
+  (`{YYYY}`, `{SEQ}`, `{SEQ:5}`), yearly or never reset, a starting number, one
+  series for invoices and one for credit memos. The number is taken in the same
+  atomic write that stores the document (`Storage.compareAndSetOrderInvoiceRecordsNumbered`:
+  one locked() hold on lowdb and doc-blob, one write transaction on the
+  relational driver), so concurrent finalisations never share or skip a number.
+  When an issuer handles a document, ITS number is the number
+  (`number_source: '<issuer id>'`) and core takes none. `invoice_numbering: 'off'`
+  keeps unnumbered, "not a tax document" records.
+- **`INVOICE_ISSUERS` result, additively:** `number_source`, `pdf: { url | private_ref }`
+  (the issuer's own PDF, served instead of core's) and `document_id`.
+- **Lifecycle** draft → issued → paid / cancelled (`invoice_status`), a due date
+  (`invoice_due_days`), paid automatically with the order's payment or by hand.
+  Cancelling a final invoice issues a storno credit memo; the invoice keeps its number.
+- **Partial invoicing:** several invoices per order by line and quantity; they
+  add up to the order to the cent. A refund is credited across them.
+- **Archive:** a numbered document's PDF is rendered once, written write-once
+  under `<private uploads>/invoices/` with its SHA-256, served instead of a
+  re-render, and backed up. A failure shows as `failed` and is retried only by hand.
+- **Template:** logo, payment terms, footer, seller VAT ID (Settings → Invoices).
+- **Email** a document to the buyer with its PDF, by staff or on issue
+  (`invoice_email_on_issue`, off by default).
+- **Webhook `order.refund_issued`** `{ order_id, refund_id, amount_minor, memo_amount_minor, currency, memo_id, memo_number, memo_url }`, once per memo.
+- **Admin → Invoices**: date range, status, type and number search, CSV export.
+  Print view `/invoices/{id}/print`, `?format=thermal` for 80 mm printers.
+- **API:** `GET /api/admin/invoices` (`?status=&from=&to=&kind=&q=&format=csv`),
+  `GET /api/admin/invoices/{id}`, `PATCH /api/admin/invoices/{id}/status`,
+  `POST /api/admin/invoices/{id}/email`; `/api/orders/{id}/invoice-records` gains
+  `pay`, `email`, `archive`, `sync` and partial `create`.
+- **Migration 17** folds the old internal reference (`invoice_internal_reference_format`)
+  into core numbering, continuing its sequence. **Every other existing shop is
+  upgraded with numbering OFF** (`invoice_numbering: 'off'`): an upgrade never
+  starts printing invoice numbers on its own. Fresh installs number by default.
+  Settings → Invoices notes that where a fiscal authority requires an approved
+  issuer (a myDATA provider in Greece), that issuer is the legal invoice.
+- **The numbering year follows the shop's timezone** (`shop_timezone`, default UTC),
+  for invoices and credit memos alike: a document finalised at 00:30 on 1 January in
+  Athens (22:30 UTC on 31 December) is numbered in the new year. Its printed date,
+  its due date and its date in Admin → Invoices (and the `from`/`to` filter) are the
+  same day in that timezone. The day is frozen on the record when core numbers it
+  (`document_date`), so a later timezone change never moves an issued document.
+- **A backup restore migrates at once.** Restoring a backup from an older schema
+  (JSON document or libSQL file) runs the migrations in the same process instead
+  of at the next restart — so an older shop restored here is not numbered before
+  migration 17 has run.
+- **The print view of an issuer's document is the issuer's PDF.** `/invoices/{id}/print`
+  redirects a record an issuer issued with its own PDF (the finance module's
+  archived invoice) to the PDF route, so no core layout carries the issuer's number.
+
+### Finance plugin ready: one order, one invoice number; a readiness audit's fixes
+
+The bundled finance plugin (ECWS Billing, `src/plugins/finance`) after a
+readiness audit for a German small business.
+
+- **The shop is invoiced through core's invoice records.** With "Shop-Bestellungen
+  automatisch abrechnen" on, the plugin is core's invoice issuer `finance`
+  (`PLUGIN_HOOKS.INVOICE_ISSUERS`). The order's record carries the plugin's GoBD
+  number (and, once core serves an issuer's PDF, its archived PDF); a retried
+  payment webhook, two webhooks at once, the
+  background retry and "Issue again" all end with one invoice and one number. A
+  refund becomes a credit note against it. Shop invoices made before this version
+  are linked to their record, never issued again. The old "on completed" path
+  only invoices orders no record covers. A cancelled draft record is never the
+  sale; a staff correction is paid from its credit note, not twice. A record the
+  plugin cannot decide the tax case of (no VAT breakdown, an exempt line, an
+  unexplained 0 % line) is refused with the reason. With the switch off the plugin is no
+  issuer at all (mirrored into the core setting `finance_shop_invoicing`; plugin
+  migration v2 copies an existing switch).
+- **Numbers across processes.** A document number is claimed on the shared
+  database (an atomic counter), so two app processes never issue the same one;
+  the integrity check now reports a number carried by two documents. More than
+  1,000 imported numbers on the same pattern no longer stop finalizing.
+  Customer and supplier numbers (the DATEV personal accounts) are claimed the
+  same way.
+- **GoBD archive.** A finalized document whose archived PDF or XML is missing or
+  altered is refused (409) instead of being re-rendered and handed out as the
+  original.
+- **English.** With the document language set to English, the default texts,
+  email, dunning letters, the Storno title and the customer portal are English
+  too (an edited text is used as written).
+- **VAT and DATEV.** A reverse-charge purchase read from an e-invoice declares
+  Kz 47/67 at the German rate (it declared 0); under Ist-Versteuerung EU B2B
+  sales (Kz 21/41) are declared by invoice date; a DATEV export must stay inside
+  one fiscal year, not one calendar year; a 7 % reverse-charge line is flagged;
+  a seller with only a Steuernummer gets a plain PDF instead of a ZUGFeRD that
+  fails EN 16931 BR-CO-26. Unsupported Lexware tax types are no longer imported
+  as domestic.
+- **Parsers.** The XML reader is linear on long tags (an 80 KB tag took 10 s);
+  MT940 amounts like `1500,` are no longer read as 0; ZIP entry names cannot
+  climb out of the archive; characters XML forbids never reach an e-invoice.
+- **Admin.** Attach a receipt to an existing expense ("Beleg nachreichen",
+  `POST /api/plugin/finance/upload/expense-receipt`); edit a bank account; dunning
+  says whether it was really sent; download errors are shown instead of raw JSON;
+  managers no longer see admin-only controls; dunning titles and texts are editable.
+- **Validated in the suite.** `tests/finance-validators.test.mjs` runs
+  `@attestwire/en16931` and `@seamless-engineering/datev-extf` (dev-only) on
+  documents the plugin makes: 0 errors. PDF/A-3b is not verified (veraPDF; the
+  command is in the plugin README).
+
+### Downloads: a complete download log, file sizes, a downloads report, extend and resend
+
+- **Every download attempt is logged**, served or refused, in its own
+  collection on all three drivers (`downloadLog` / `download_log`) — not on the
+  order, where it was capped at the newest 50, and never in the public change
+  feed. A row holds the time, order, line, product, file name (never its
+  location), outcome (`success`, `expired`, `limit_reached`, `revoked`,
+  `not_found`, `not_available`, `file_missing`, `busy`), bytes sent (a
+  streamed file's size, i.e. the response's Content-Length — whether the buyer
+  received every byte is not known; absent for a redirect), and the address and
+  User-Agent from `requestClient(locals)` (UA capped at 512). A forged link is
+  not logged, and refusals are capped at 20 rows per entitlement and outcome per
+  minute, so a leaked link cannot turn into a write per request. The order
+  keeps the summary: counts and the new `last_download_at`.
+- **Changed:** `DownloadEntitlement.log` is no longer written. **Migration 18**
+  moves each legacy on-order log into the collection (once; re-runs insert
+  nothing) and removes it from the order, and fills `size_bytes` (below).
+  `GET /api/orders/{id}/downloads` now returns the order's history as `log`
+  (newest first, `log_next_cursor` / `?log_cursor=`).
+- **Retention:** `downloads_log_retention_days`, default 730 (two years — the
+  minimum period of a trader's liability for digital content under Directive
+  (EU) 2019/770), 30–3650, in Settings → Shop → Downloads; the scheduler purges older
+  rows.
+- **`size_bytes` on downloadable files**: measured for private files and own
+  media on every product save; an https file keeps a supplied size. Shown on the
+  buyer's list and in the public catalogue.
+- **Downloads report**: `/admin/orders/downloads` and `GET /api/orders/downloads`
+  — filters by date, product, customer (email or id), order and outcome, cursor
+  paging, `?format=csv` export (50,000 rows max, formula-defused). A filter that
+  cannot be read is a 400, never "everything", and so is a customer with more
+  than 500 orders with downloads (narrow by order or date). New storage methods
+  `getOrdersByIds` and `appendDownloadLogRows` on all three drivers.
+- **Order panel**: the history (loaded when opened), **Extend** (`action:
+  'extend'`, `days` and/or `downloads`) and **Email download links** (`action:
+  'resend'`: a fresh receipt link through the configured transport, never a
+  counted link, 5 per address per hour).
+- **GDPR**: the subject export includes the download-log rows; erasure removes
+  ip and ua and keeps the rows and counts (`EraseReport.downloadLogScrubbed`).
+
 ### Plugin platform: named scopes, the shopper's address, plugin webhook events, and a public order counter
 
 Four core seams a storefront game (the paid campaign-games module) builds on, each
@@ -644,6 +822,50 @@ slug. The admin editor does this for you. The typed client has
   looked like a request for non-featured products and returned all of them. A
   false flag is now omitted, as the typed client does, and the tool's schema
   says `false` means no filter.
+### Staff passwords follow a password policy
+
+New and changed staff passwords must now meet a policy, set on **Admin → Users →
+Password policy**. Defaults: at least **12 characters**, not on the bundled
+common-password list (also catching the same word with a year or `!` added), not
+containing the account's email or the part before the `@`, and not one of the
+account's **last 5** passwords. Rules for uppercase, lowercase, numbers and
+symbols exist but are off by default, as NIST SP 800-63B advises.
+
+- Enforced everywhere a password is set: creating a user, changing your own
+  password, an admin setting someone's password, the emailed reset link, and
+  the `npm run setup` / `npm run reset-password` scripts. A refusal is a 422
+  naming every problem (`error.details.problems`, codes `too_short`,
+  `too_long`, `missing_*`, `too_common`, `contains_email`, `reused`,
+  `reuse_throttled`). `POST /api/users/update` also answers 403 for a
+  password change under a switched session and 409 when the password changed
+  while the request was being checked (reload and retry).
+- **Existing passwords keep working.** Nobody is forced to change at next
+  sign-in, and tightening the policy is not retroactive. The bootstrap admin
+  seeded on first boot is exempt (a warning is logged if `ADMIN_PASSWORD` is
+  weak); its next change is not.
+- Recent passwords are remembered as hashes only, never in plain text, and are
+  not checked when an admin sets someone else's password, so an admin cannot
+  use it to learn another person's old passwords.
+- A strength meter on the profile, Users and reset-password forms.
+- API: `GET|PATCH /api/settings/password-policy` (admin; every change is in the
+  audit log with its before and after) and `POST /api/users/password-check`
+  (signed-in staff; never says whether a password was used before). Password
+  changes are audited as `auth.password_change`.
+- Reuse is only checked for a password that passes every other rule, at most
+  10 reuse checks per account per 15 minutes (`PASSWORD_REUSE_CHECK_LIMIT`;
+  over it the refusal is `reuse_throttled`, never "reused"), and never under a
+  switched ("switch user") session — password changes are refused there. Every refusal
+  is audited as `auth.password_change.refused` with the problem codes.
+- The common-password list is an interim 785-entry list (the top of Mark
+  Burnett's 10k list as in SecLists, MIT, plus default credentials), not the
+  plan's top-100k; `scripts/gen-common-passwords.mjs` regenerates it from a
+  larger list. See THIRD-PARTY-NOTICES.md.
+- The shell scripts need the project source and its `node_modules`; outside a
+  project they refuse rather than set an unchecked password.
+- Expiry is not built: the plan rules out forced changes and NIST advises
+  against periodic expiry.
+- A new test, `tests/password-policy.test.mjs`, covers the rules, every route and
+  script that sets a password, and history on all three storage drivers.
 
 ### Staff can tag orders
 

@@ -24,6 +24,8 @@ import { brandKey, normalizeBrand, relatedBrandPairs, summarizeBrands } from './
 import type { SavedAddress, ThemeConfig } from '../core/models';
 import { defaultLocale } from './i18n';
 import { migrateSubscribersToLedger } from './consent-ledger';
+import { migrateLegacyDownloadLogs } from './commerce/download-log-rows';
+import { withDownloadSizes } from './commerce/download-files';
 
 export interface Migration {
   /** Version the DB is AT after this migration applies. Ascending, gap-free. */
@@ -622,6 +624,81 @@ export const MIGRATIONS: Migration[] = [
     // skipped. Append-only, like every other ledger write.
     async up(storage) {
       await migrateSubscribersToLedger(storage);
+    },
+  },
+  {
+    version: 17,
+    name: 'internal-reference-into-core-numbering',
+    // Core numbering (invoice-numbering.ts) replaces the optional "internal
+    // reference" (`invoice_internal_reference_format`, `{year}` / `{n}`, one
+    // counter shared by invoices and memos, never reset). A shop that had it
+    // switched on keeps its sequence: its format becomes the invoice pattern
+    // (`{year}` → `{YYYY}`, `{n}` → `{SEQ}`), the counter never resets, and
+    // the first core number is one past the last reference handed out — so
+    // no number is ever printed twice. Credit memos get their own series
+    // under the default `CM-` pattern. Records that already carry a reference
+    // keep it.
+    //
+    // EVERY OTHER existing shop gets core numbering OFF (coordinator decision,
+    // 2026-10-26): an upgrade must not start printing "Invoice INV-…" on a
+    // shop that never numbered its documents — in Greece, for one, only a
+    // myDATA provider may issue the legal invoice. The operator switches it
+    // on in Settings → Invoices. A FRESH install is stamped at the latest
+    // version and never runs this, so it keeps the default: numbering on.
+    //
+    // Idempotent: it only acts while `invoice_numbering` was never set (the
+    // key did not exist before this migration), and it leaves the old key in
+    // place (nothing reads it).
+    async up(storage) {
+      const mode = (await storage.getSetting('invoice_numbering'))?.value;
+      const modeUnset = mode === undefined || mode === null || (typeof mode === 'string' && !mode.trim());
+      const old = (await storage.getSetting('invoice_internal_reference_format'))?.value;
+      if (typeof old !== 'string' || !old.trim() || !old.includes('{n}')) {
+        if (modeUnset) await storage.updateSetting('invoice_numbering', 'off');
+        return;
+      }
+      const already = (await storage.getSetting('invoice_number_pattern'))?.value;
+      if (typeof already === 'string' && already.trim()) return;
+      const pattern = old.trim().replace(/\{year\}/g, '{YYYY}').replace(/\{n\}/g, '{SEQ}');
+      const used = await storage.peekSequence('invoice_internal_reference');
+      await storage.updateSetting('invoice_number_pattern', pattern);
+      await storage.updateSetting('invoice_number_reset', 'never');
+      await storage.updateSetting('invoice_number_start', Math.max(1, used + 1));
+      await storage.updateSetting('invoice_numbering', 'core');
+    },
+  },
+  {
+    version: 18,
+    name: 'download-log-collection-and-file-sizes',
+    // Two things the download log (lib/commerce/download-log.ts) needs from
+    // data written before it existed:
+    //
+    //  1. Each entitlement's on-order log (the newest 50 downloads, with IP)
+    //     becomes rows in the download log collection, outcome `success`,
+    //     `source: 'migration'`, and is then REMOVED from the order. Removed,
+    //     not left beside the copy: the retention purge applies to the
+    //     collection, and an IP left on the order would outlive it forever.
+    //     Each move is a compare-and-set on the order's entitlements, so a
+    //     download landing during the upgrade is not lost; row ids are derived
+    //     from the entry, so a re-run inserts nothing twice.
+    //  2. `size_bytes` on every downloadable file the core can measure — a
+    //     private file or own media — on products and on the copies frozen
+    //     into entitlements. An https file is left alone: the core never
+    //     fetches a remote file to weigh it.
+    //
+    // Both helpers come from modules that never import LocalDB (which imports
+    // this file): download-log-rows.ts and download-files.ts.
+    async up(storage) {
+      for (const product of await storage.getProducts()) {
+        if (!Array.isArray(product.downloads) || product.downloads.length === 0) continue;
+        const next = await withDownloadSizes(product.downloads);
+        if (JSON.stringify(next) !== JSON.stringify(product.downloads)) await storage.updateProduct(product.id, { downloads: next });
+      }
+      await migrateLegacyDownloadLogs(storage, async (ents) => {
+        const out = [];
+        for (const e of ents) out.push(Array.isArray(e.files) && e.files.length ? { ...e, files: await withDownloadSizes(e.files) } : e);
+        return out;
+      });
     },
   },
 ];

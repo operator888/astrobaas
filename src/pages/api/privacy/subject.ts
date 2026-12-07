@@ -65,6 +65,7 @@ export const GET: APIRoute = async ({ url, locals }) => {
         has_customer: !!data.customer,
         submissions: data.submissions.reduce((n, g) => n + g.entries.length, 0),
         reviews: data.reviews.length,
+        downloads: data.downloads.length,
       },
     });
 
@@ -117,6 +118,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
         submissions: report.deleted.submissions,
         reviews_deleted: report.deleted.reviews,
         reviews_anonymised: report.reviewsAnonymised,
+        download_log_scrubbed: report.downloadLogScrubbed,
         change_feed: report.deleted.changeFeed,
         webhook_deliveries: report.deleted.webhookDeliveries,
         staff_account_found: report.staffAccountFound,

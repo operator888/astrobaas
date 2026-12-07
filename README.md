@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/operator888/astrobaas/actions/workflows/ci.yml/badge.svg)](https://github.com/operator888/astrobaas/actions/workflows/ci.yml)
 [![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-blue.svg)](./LICENSE)
-[![Node](https://img.shields.io/badge/node-%E2%89%A522.12-3c873a.svg)](./.nvmrc)
+[![Node](https://img.shields.io/badge/node-%E2%89%A522.23.4-3c873a.svg)](./.nvmrc)
 
 **A self-hostable, TypeScript-native backend — auth, data, REST API and file
 storage — with a content admin built in.** One Node process, no PHP, no plugin
@@ -54,7 +54,7 @@ install serves one site.
 
 ## Quick start
 
-Requires **Node 22.12 or newer** (see `.nvmrc`). Check with `node -v`. On
+Requires **Node 22.23.4 or newer** (see `.nvmrc`). Check with `node -v`. On
 Node 20, `npx` prints a screen of `EBADENGINE Unsupported engine` warnings and
 `create` stops with a one-line message; `nvm install 22 && nvm use 22`, or the
 installer from [nodejs.org](https://nodejs.org), fixes both.
@@ -183,7 +183,7 @@ with a screen reader — so this is a floor that stops regressions, **not a
 conformance claim**. If your shop falls under the European Accessibility Act,
 your own theme, content and an audit are still yours to do.
 
-**Plugins.** 23 filter and action hooks across content, commerce, search,
+**Plugins.** 31 filter and action hooks across content, commerce, search,
 crawler policy and payments, with persisted activation, error isolation, a
 namespaced store and a typed API from `astrobaas/core`. See
 [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md).
@@ -417,6 +417,18 @@ EMAIL_REPLY_TO=info@example.com    # where replies go, if EMAIL_FROM is unmonito
 Then prove it works before you need it — `npm run mail:test you@example.com`
 sends one message through the app's own mail code and exits non-zero if the
 server refuses it.
+
+**Language and wording.** Admin → **Email wording** sets the language every
+transactional email is sent in (`email_locale`: unset means the site's default
+locale, then English — it does not touch `SITE_LOCALES` routing) and lets an
+admin reword each email per language: the order confirmation, the new-order
+notice to the shop, shipped, downloads ready, and the sign-in emails. The
+items, totals, payment details and receipt button are rendered by code into
+the operator's wording as placeholders (`{{order_lines}}`, `{{order_totals}}`,
+…), so a total cannot be retyped wrong; a template missing a required one is
+refused on save and, if stored some other way, never sent. Built-in wording
+ships in English, Greek and German. The editor previews an email against a
+sample or a real order and sends a test through the normal mail path.
 
 **[docs/EMAIL.md](./docs/EMAIL.md) is the operator's reference:** every option,
 what is retried and what is deliberately never retried, why a send can end as

@@ -5,6 +5,8 @@ import { makeResetToken, dummyVerifyPassword } from '../../../lib/auth';
 import { sendEmail } from '../../../lib/email';
 import { captchaCheck } from '../../../lib/captcha';
 import { renderStoredTemplate } from '../../../lib/email-templates';
+import { emailStrings } from '../../../lib/commerce/email-strings';
+import { resolveEmailLocale, EMAIL_LOCALE_SETTING } from '../../../lib/email-locale';
 
 // Public. Start a password reset. ALWAYS returns the same generic success
 // response whether or not the email exists, so it can't be used to enumerate
@@ -63,7 +65,8 @@ export const POST: APIRoute = async ({ request, locals }) => {
     const mail = await renderStoredTemplate('password_reset', {
       site_title: siteTitle ?? 'this site',
       reset_link: link,
-      expires_in: 'one hour',
+      // In the email's language; the template renderer resolves it the same way.
+      expires_in: emailStrings(resolveEmailLocale({ [EMAIL_LOCALE_SETTING]: (await LocalDB.getSetting(EMAIL_LOCALE_SETTING).catch(() => null))?.value })).oneHour,
     }, (key) => LocalDB.getSetting(key));
     void sendEmail({
       to: user!.email,

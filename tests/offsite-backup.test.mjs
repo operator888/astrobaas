@@ -60,6 +60,9 @@ await fs.mkdir(path.join(tmp, 'private', 'finance', 'ab'), { recursive: true });
 await fs.mkdir(path.join(tmp, 'private', 'exports'), { recursive: true });
 await fs.writeFile(path.join(tmp, 'private', 'finance', 'ab', 'fa_1.pdf'), Buffer.from('%PDF-receipt'));
 await fs.writeFile(path.join(tmp, 'private', 'exports', 'tmp.zip'), Buffer.from('working file'));
+// Core's issued invoice PDFs (invoice-document.ts) go in too.
+await fs.mkdir(path.join(tmp, 'private', 'invoices', '2026'), { recursive: true });
+await fs.writeFile(path.join(tmp, 'private', 'invoices', '2026', 'o1.inv-1.pdf'), Buffer.from('%PDF-invoice'));
 
 const O = await load('src/lib/backup/offsite.ts', 'offsite');
 
@@ -448,7 +451,8 @@ const at = (iso) => new Date(iso);
   const body = p.ok ? JSON.parse(Buffer.from(p.body).toString('utf8')) : {};
   const priv = (body.private_files ?? []).map((f) => f.path);
   check('backup carries the bookkeeping archive (private uploads/finance)', priv.includes('finance/ab/fa_1.pdf'));
-  check('...and only that subtree, not other private working files', priv.every((x) => x.startsWith('finance/')));
+  check('backup carries core\'s issued invoice archive (private uploads/invoices)', priv.includes('invoices/2026/o1.inv-1.pdf'));
+  check('...and only those subtrees, not other private working files', priv.every((x) => x.startsWith('finance/') || x.startsWith('invoices/')) && !priv.some((x) => x.startsWith('exports/')));
   check('...with the exact bytes', Buffer.from(body.private_files.find((f) => f.path === 'finance/ab/fa_1.pdf').base64, 'base64').toString() === '%PDF-receipt');
 }
 

@@ -222,6 +222,7 @@ const cookieDeclaration = buildCookieDeclaration(
         count(counts, 'Product reviews', (current.reviews ?? []).length);
         count(counts, 'Newsletter', current.newsletter ? 'yes' : 'no');
         count(counts, 'Consent records', (current.consent ?? []).length);
+        count(counts, 'Download records', (current.downloads ?? []).length);
         const ledgerLink = $<HTMLAnchorElement>('ledger-link');
         ledgerLink.href = `/admin/privacy/consent?email=${encodeURIComponent(current.email)}`;
         $<HTMLElement>('result-subject').textContent =
@@ -344,6 +345,7 @@ const cookieDeclaration = buildCookieDeclaration(
         line(`${r.deleted.submissions} form submission(s) deleted`);
         line(`${r.reviewsAnonymised ?? 0} published review(s) kept as a rating only`);
         line(`${r.deleted.reviews ?? 0} unpublished review(s) deleted`);
+        line(`${r.downloadLogScrubbed ?? 0} download record(s) kept, IP address and browser removed`);
         for (const note of r.notes ?? []) line(note);
         $<HTMLElement>('erase-report').classList.remove('hidden');
         $<HTMLInputElement>('erase-confirm').value = '';

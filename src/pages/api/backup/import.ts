@@ -3,12 +3,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { ApiResponseBuilder } from '../../../lib/api-response';
 import { getDbPath, getUploadsDir, getPrivateUploadsDir } from '../../../lib/paths';
-import { MAX_ARCHIVE_BYTES } from '../../../lib/backup/offsite';
+import { MAX_ARCHIVE_BYTES, PRIVATE_BACKUP_SUBDIRS } from '../../../lib/backup/offsite';
 import { localSqlitePath, openSqlite, sqliteFileUrl, swapLocalSqliteFile } from '../../../lib/storage/local-sqlite';
 import type { Client } from '@libsql/client';
 import { sanitizeHtml } from '../../../lib/sanitize';
 import { sanitizeSvg } from '../../../lib/media/svg-sanitize';
 import { invalidateMediaBase } from '../../../lib/media-base';
+import { LocalDB } from '../../../lib/localdb';
 
 /**
  * Restore from a backup JSON.
@@ -96,6 +97,10 @@ export const POST: APIRoute = async ({ request, locals }) => {
       const restoreErr = await restoreSqlite(body as any, dbUrl);
       if (restoreErr) return ApiResponseBuilder.badRequest(restoreErr);
       invalidateMediaBase();
+      // NOT migrated here: the swapped file must stay ONE file until the
+      // restart this response asks for (a migration write would open a -wal
+      // beside it; see tests/sqlite-concurrency.test.mjs section 6). The restart
+      // runs the migrations.
       const media = await restoreUploads(body, uploadsRoot);
       const archive = await restorePrivateFiles(body);
       // The archive's own notes travel back to the operator. offsite.ts writes
@@ -142,6 +147,9 @@ export const POST: APIRoute = async ({ request, locals }) => {
       }
       await fs.mkdir(path.dirname(dbPath), { recursive: true });
       await fs.writeFile(dbPath, JSON.stringify(incoming, null, 2) + '\n');
+      // A document from an older schema is migrated before anything reads it
+      // (without this it ran at its old version until a restart).
+      await LocalDB.migrateAfterRestore();
     // A restore rewrites the settings rows behind LocalDB's back, so the
     // memoised media base would keep serving the OLD site's origin in every
     // media URL until the process restarted. Restoring one shop's backup onto
@@ -237,12 +245,13 @@ async function restoreUploads(
 
 /**
  * Bring back the private bookkeeping archive (`private_files`, under
- * `<private uploads>/finance/`).
+ * `<private uploads>/finance/` and `<private uploads>/invoices/` — the list
+ * is `PRIVATE_BACKUP_SUBDIRS`, the one the backup writes).
  *
  * The archive is write-once and content-addressed, so a file that already
  * exists is KEPT, never overwritten — restoring an older backup can add the
  * receipts that went missing but can never replace one that is there. Only
- * the `finance/` subtree is accepted; anything else in the list is skipped,
+ * those subtrees are accepted; anything else in the list is skipped,
  * as is any path that would leave it. Files are written owner-read-only.
  */
 async function restorePrivateFiles(body: unknown): Promise<{ restored: number; kept: number; skipped: number }> {
@@ -255,9 +264,10 @@ async function restorePrivateFiles(body: unknown): Promise<{ restored: number; k
   for (const f of files) {
     if (!f || typeof f.path !== 'string' || typeof f.base64 !== 'string') { skipped += 1; continue; }
     const rel = f.path.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (!rel.startsWith('finance/') || rel.split('/').some((seg: string) => seg === '..' || seg === '')) { skipped += 1; continue; }
+    const sub = PRIVATE_BACKUP_SUBDIRS.find((d) => rel.startsWith(`${d}/`));
+    if (!sub || rel.split('/').some((seg: string) => seg === '..' || seg === '')) { skipped += 1; continue; }
     const target = path.resolve(root, rel);
-    if (!target.startsWith(path.join(root, 'finance') + path.sep)) { skipped += 1; continue; }
+    if (!target.startsWith(path.join(root, sub) + path.sep)) { skipped += 1; continue; }
     try {
       await fs.access(target);
       kept += 1;

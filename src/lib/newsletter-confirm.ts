@@ -126,9 +126,11 @@ export function confirmEmail(
   url: string,
   siteTitle?: string,
   stored?: unknown,
+  /** The email language (lib/email-locale.ts). Default English. */
+  locale = 'en',
 ): { to: string; subject: string; text: string } {
   const shop = (siteTitle || 'our newsletter').replace(/[\r\n]+/g, ' ').trim();
-  const rendered = renderEmailTemplate('newsletter_confirm', { site_title: shop, confirm_link: url }, stored);
+  const rendered = renderEmailTemplate('newsletter_confirm', { site_title: shop, confirm_link: url }, stored, { locale });
   return { to: email, subject: rendered!.subject, text: rendered!.text };
 }
 

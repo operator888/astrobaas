@@ -12,6 +12,7 @@ export const nav = {
   'admin.nav.media': 'Πολυμέσα',
   'admin.nav.products': 'Προϊόντα',
   'admin.nav.orders': 'Παραγγελίες',
+  'admin.nav.invoices': 'Τιμολόγια',
   'admin.nav.customers': 'Πελάτες',
   'admin.nav.messages': 'Μηνύματα',
   'admin.nav.themes': 'Θέματα',

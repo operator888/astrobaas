@@ -3,39 +3,64 @@ import AdminLayout from '../../layouts/AdminLayout.astro';
 import { canOpenAdminPage } from '../../lib/admin-access';
 
 /**
- * Rewording the emails the site sends (C-112).
+ * Rewording the emails the site sends (C-112), per language.
  *
  * ## Why a screen rather than a settings field
  *
- * Each template has a subject, a body, a list of placeholders, and a preview of
- * what actually arrives. That is a page, and squeezing it into the settings
- * form would have meant five more text areas with no way to see the result.
+ * Each template has a subject, a body, a list of placeholders, a language,
+ * and a preview of what actually arrives. That is a page, and squeezing it
+ * into the settings form would have meant twenty more text areas with no way
+ * to see the result.
  *
  * ## The preview comes from the SERVER
  *
- * It is rendered by the same function that renders the real email, so what is
- * shown is what would be sent. A preview drawn in the browser would be a second
- * implementation of the placeholder rules, and the moment they diverged the
- * preview would be reassuring and wrong.
+ * It is rendered by the same builders that render the real email
+ * (lib/email-preview.ts), so what is shown is what would be sent. A preview
+ * drawn in the browser would be a second implementation of the placeholder
+ * rules, and the moment they diverged the preview would be reassuring and
+ * wrong.
+ *
+ * ## Showing the HTML part without loosening the CSP
+ *
+ * An email's HTML is styled inline, which this page's CSP forbids — and an
+ * iframe would inherit the same policy (srcdoc, blob:) or be refused by
+ * `frame-ancestors 'none'` (a same-origin URL). So the server's markup is
+ * parsed INERT (DOMParser runs no script and loads nothing), rebuilt element
+ * by element from an allow-list, its styles applied through the CSSOM (which
+ * CSP does not govern), and placed in a shadow root so the admin's own CSS
+ * does not bleed into it. Every string in it was escaped by the server first;
+ * the rebuild is a second fence, not the first.
  */
 const user = Astro.locals.user;
 if (!canOpenAdminPage('/admin/email-templates', user?.role)) {
   return Astro.redirect('/admin');
 }
+const t = Astro.locals.t;
 ---
 
-<AdminLayout title="Email wording">
+<AdminLayout title={t('admin.emailTemplates.title')}>
   <div class="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-    <h1 class="text-2xl font-semibold text-gray-900 mb-2">Email wording</h1>
-    <p class="text-sm text-gray-500 mb-6">
-      The words in the emails this site sends. Not who they go to, or when — those stay where
-      they are decided. Placeholders in <span class="font-mono text-xs">{'{{braces}}'}</span> are
-      filled in when the email is sent; the preview below each one shows the result.
-    </p>
+    <h1 class="text-2xl font-semibold text-gray-900 mb-2">{t('admin.emailTemplates.title')}</h1>
+    <p class="text-sm text-gray-500 mb-6">{t('admin.emailTemplates.intro')}</p>
+
+    <section class="bg-white border border-gray-200 rounded-xl p-6 mb-6" aria-labelledby="email-lang-title">
+      <h2 id="email-lang-title" class="text-lg font-semibold text-gray-900 mb-1">{t('admin.emailTemplates.languageTitle')}</h2>
+      <p class="text-sm text-gray-500 mb-3">{t('admin.emailTemplates.languageHint')}</p>
+      <div class="flex flex-wrap items-center gap-3">
+        <select id="email-locale" class="px-3 py-2 border border-gray-300 rounded-lg text-sm" aria-labelledby="email-lang-title"></select>
+        <button id="email-locale-save" type="button" class="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium">{t('admin.emailTemplates.languageSave')}</button>
+        <span id="email-locale-status" class="text-sm text-gray-600" role="status"></span>
+      </div>
+    </section>
+
+    <div class="flex flex-wrap items-center gap-2 mb-4">
+      <span class="text-sm font-medium text-gray-700">{t('admin.emailTemplates.editing')}</span>
+      <div id="tpl-locales" class="flex flex-wrap gap-2" role="group"></div>
+    </div>
 
     <p id="tpl-error" class="hidden text-sm text-red-600 mb-4"></p>
     <div id="tpl-list" class="space-y-6">
-      <p class="text-sm text-gray-500">Loading…</p>
+      <p class="text-sm text-gray-500">{t('admin.emailTemplates.loading')}</p>
     </div>
   </div>
 </AdminLayout>
@@ -44,15 +69,28 @@ if (!canOpenAdminPage('/admin/email-templates', user?.role)) {
   (function () {
     const list = document.getElementById('tpl-list') as HTMLElement;
     const errorBox = document.getElementById('tpl-error') as HTMLElement;
+    const localeBar = document.getElementById('tpl-locales') as HTMLElement;
+    const localeSelect = document.getElementById('email-locale') as HTMLSelectElement;
+    const localeSave = document.getElementById('email-locale-save') as HTMLButtonElement;
+    const localeStatus = document.getElementById('email-locale-status') as HTMLElement;
     if (!list) return;
 
+    const T = (k: string, p?: Record<string, string>) => (window as any).t(k, p) as string;
+    /** A catalogue key, or the server's English when the key is missing. */
+    const tr = (k: string, fallback: string) => { const v = T(k); return v === k ? fallback : v; };
     const csrf = () => decodeURIComponent((document.cookie.match(/(?:^|; )astrobaas_csrf=([^;]*)/) ?? [])[1] ?? '');
+    const uiLocale = ((window as any).__ASTROBAAS_I18N__?.locale as string) || document.documentElement.lang || 'en';
+    const langName = (code: string) => {
+      try { return new Intl.DisplayNames([uiLocale], { type: 'language' }).of(code) || code; } catch { return code; }
+    };
+
+    let editingLocale = new URLSearchParams(location.search).get('locale') || '';
 
     /**
      * Every node built with createElement and textContent.
      *
      * The strings here include an operator's own subject line and a rendered
-     * preview containing sample values — exactly the text that must never be
+     * preview containing order data — exactly the text that must never be
      * parsed as markup on an admin page.
      */
     function el(tag: string, className = '', text = '') {
@@ -62,17 +100,135 @@ if (!canOpenAdminPage('/admin/email-templates', user?.role)) {
       return node;
     }
 
-    function card(tpl: any) {
+    /* ---- the HTML preview: inert parse, allow-list rebuild, shadow root ---- */
+    const TAGS = new Set(['table', 'tbody', 'thead', 'tr', 'td', 'th', 'p', 'a', 'strong', 'b', 'em', 'i', 'br', 'span', 'small', 'div', 'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'hr']);
+    const ATTRS = new Set(['align', 'width', 'cellpadding', 'cellspacing', 'border', 'role', 'colspan', 'valign']);
+    function rebuild(src: Node, into: Node) {
+      for (const child of Array.from(src.childNodes)) {
+        if (child.nodeType === Node.TEXT_NODE) { into.appendChild(document.createTextNode(child.textContent ?? '')); continue; }
+        if (child.nodeType !== Node.ELEMENT_NODE) continue;
+        const e = child as Element;
+        const tag = e.tagName.toLowerCase();
+        if (!TAGS.has(tag)) { rebuild(e, into); continue; }
+        const out = document.createElement(tag);
+        for (const a of Array.from(e.attributes)) {
+          const name = a.name.toLowerCase();
+          if (ATTRS.has(name)) out.setAttribute(name, a.value);
+          else if (name === 'style') (out as HTMLElement).style.cssText = a.value;
+          else if (name === 'href' && tag === 'a' && /^https?:\/\//i.test(a.value)) {
+            out.setAttribute('href', a.value);
+            out.setAttribute('target', '_blank');
+            out.setAttribute('rel', 'noopener noreferrer');
+          }
+        }
+        rebuild(e, out);
+        into.appendChild(out);
+      }
+    }
+    function showHtml(host: HTMLElement, html: string) {
+      const root = host.shadowRoot ?? host.attachShadow({ mode: 'open' });
+      root.replaceChildren();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const wrap = document.createElement('div');
+      // The email's own outer background, so the preview looks like a mail client.
+      const bodyStyle = doc.body.getAttribute('style');
+      if (bodyStyle) wrap.style.cssText = bodyStyle;
+      rebuild(doc.body, wrap);
+      root.appendChild(wrap);
+    }
+
+    function previewBlock() {
+      const box = el('div', 'mt-4 border-t border-gray-100 pt-4');
+      box.append(el('h3', 'text-xs font-semibold uppercase tracking-wide text-gray-500 mb-2', T('admin.emailTemplates.whatArrives')));
+      const subject = el('p', 'text-sm font-medium text-gray-900 mb-2');
+      const tabs = el('div', 'flex gap-2 mb-2');
+      const htmlTab = el('button', 'px-3 py-1 text-xs rounded-full border', T('admin.emailTemplates.previewFormatted')) as HTMLButtonElement;
+      const textTab = el('button', 'px-3 py-1 text-xs rounded-full border', T('admin.emailTemplates.previewText')) as HTMLButtonElement;
+      htmlTab.type = 'button'; textTab.type = 'button';
+      tabs.append(htmlTab, textTab);
+      const htmlHost = el('div', 'rounded-lg border border-gray-200 overflow-auto max-h-[640px]');
+      htmlHost.dataset.preview = 'html';
+      const text = el('pre', 'text-sm text-gray-800 bg-gray-50 rounded-lg p-4 whitespace-pre-wrap');
+      text.dataset.preview = 'text';
+      box.append(subject, tabs, htmlHost, text);
+      let mode: 'html' | 'text' = 'html';
+      let hasHtml = false;
+      const sync = () => {
+        const html = hasHtml && mode === 'html';
+        htmlHost.hidden = !html;
+        text.hidden = html;
+        tabs.hidden = !hasHtml;
+        htmlTab.className = `px-3 py-1 text-xs rounded-full border ${html ? 'bg-gray-900 text-white' : 'text-gray-700'}`;
+        textTab.className = `px-3 py-1 text-xs rounded-full border ${!html ? 'bg-gray-900 text-white' : 'text-gray-700'}`;
+        htmlTab.setAttribute('aria-pressed', String(html));
+        textTab.setAttribute('aria-pressed', String(!html));
+      };
+      htmlTab.addEventListener('click', () => { mode = 'html'; sync(); });
+      textTab.addEventListener('click', () => { mode = 'text'; sync(); });
+      return {
+        box,
+        set(p: { subject?: string; text?: string; html?: string } | null) {
+          subject.textContent = T('admin.emailTemplates.subjectLine', { subject: p?.subject ?? '' });
+          text.textContent = p?.text ?? '';
+          hasHtml = !!p?.html;
+          if (p?.html) showHtml(htmlHost, p.html);
+          sync();
+        },
+      };
+    }
+
+    function insertAt(input: HTMLTextAreaElement | HTMLInputElement, token: string) {
+      const start = input.selectionStart ?? input.value.length;
+      const end = input.selectionEnd ?? input.value.length;
+      input.value = input.value.slice(0, start) + token + input.value.slice(end);
+      input.focus();
+      input.selectionStart = input.selectionEnd = start + token.length;
+    }
+
+    async function api(path: string, method: string, body?: unknown) {
+      const res = await fetch(path, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf() },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const json = await res.json().catch(() => null);
+      return { res, json, message: json?.error?.message || json?.message || '' };
+    }
+
+    function card(tpl: any, locale: string) {
       const section = el('section', 'bg-white border border-gray-200 rounded-xl p-6');
+      section.dataset.template = tpl.id;
+      const label = tr(`admin.emailTemplates.tpl.${tpl.id}.label`, tpl.label);
 
-      const head = el('div', 'flex items-start justify-between gap-4 mb-1');
-      head.append(el('h2', 'text-lg font-semibold text-gray-900', tpl.label));
-      if (tpl.customised) head.append(el('span', 'text-xs px-2 py-1 rounded-full bg-amber-100 text-amber-800', 'Customised'));
+      const head = el('div', 'flex flex-wrap items-start justify-between gap-2 mb-1');
+      head.append(el('h2', 'text-lg font-semibold text-gray-900', label));
+      const badges = el('div', 'flex flex-wrap gap-2');
+      badges.append(el('span', 'text-xs px-2 py-1 rounded-full bg-gray-100 text-gray-700',
+        T(tpl.audience === 'staff' ? 'admin.emailTemplates.audienceStaff' : 'admin.emailTemplates.audienceCustomer')));
+      if (tpl.customised) {
+        const b = el('span', 'text-xs px-2 py-1 rounded-full bg-amber-100 text-amber-800', T('admin.emailTemplates.customised'));
+        b.dataset.badge = 'customised';
+        badges.append(b);
+      }
+      head.append(badges);
       section.append(head);
-      section.append(el('p', 'text-sm text-gray-500 mb-4', tpl.when));
+      section.append(el('p', 'text-sm text-gray-500 mb-2', tr(`admin.emailTemplates.tpl.${tpl.id}.when`, tpl.when)));
+      if (tpl.customisedLocales?.length) {
+        section.append(el('p', 'text-xs text-gray-500 mb-2',
+          T('admin.emailTemplates.customisedIn', { languages: tpl.customisedLocales.map(langName).join(', ') })));
+      }
+      if (tpl.builtinLocale !== locale) {
+        section.append(el('p', 'text-xs text-gray-500 mb-2', T('admin.emailTemplates.builtinFallback')));
+      }
+      if (tpl.storedProblem) {
+        section.append(el('p', 'text-xs text-red-700 bg-red-50 rounded p-2 mb-2', T('admin.emailTemplates.storedProblem', { problem: tpl.storedProblem })));
+      }
 
-      const subjLabel = el('label', 'block text-xs font-medium text-gray-700 mb-1', 'Subject');
+      const subjId = `tpl-${tpl.id}-subject`;
+      const subjLabel = el('label', 'block text-xs font-medium text-gray-700 mb-1 mt-2', T('admin.emailTemplates.subject'));
+      subjLabel.setAttribute('for', subjId);
       const subject = document.createElement('input');
+      subject.id = subjId;
       subject.type = 'text';
       subject.value = tpl.subject;
       subject.className = 'w-full px-3 py-2 border border-gray-300 rounded-lg text-sm';
@@ -80,87 +236,209 @@ if (!canOpenAdminPage('/admin/email-templates', user?.role)) {
 
       let bodyInput: HTMLTextAreaElement | null = null;
       if (tpl.subjectOnly) {
-        section.append(el('p', 'mt-2 text-xs text-gray-500',
-          'Only the subject can be changed here. The body of this one is an itemised document with a '
-          + 'plain-text and an HTML version that have to agree, so it stays built in.'));
+        section.append(el('p', 'mt-2 text-xs text-gray-500', T('admin.emailTemplates.subjectOnly')));
       } else {
-        section.append(el('label', 'block text-xs font-medium text-gray-700 mt-4 mb-1', 'Message'));
+        const bodyId = `tpl-${tpl.id}-body`;
+        const bodyLabel = el('label', 'block text-xs font-medium text-gray-700 mt-4 mb-1', T('admin.emailTemplates.message'));
+        bodyLabel.setAttribute('for', bodyId);
         bodyInput = document.createElement('textarea');
-        bodyInput.rows = 10;
+        bodyInput.id = bodyId;
+        bodyInput.rows = Math.min(24, Math.max(8, String(tpl.body).split('\n').length + 1));
         bodyInput.value = tpl.body;
         bodyInput.className = 'w-full px-3 py-2 border border-gray-300 rounded-lg text-sm font-mono';
-        section.append(bodyInput);
+        section.append(bodyLabel, bodyInput);
+        if (tpl.bodyOptional) section.append(el('p', 'mt-1 text-xs text-gray-500', T('admin.emailTemplates.bodyOptional')));
       }
 
-      const placeholders = el('p', 'mt-2 text-xs text-gray-500',
-        `Available: ${tpl.placeholders.map((p: string) => `{{${p}}}`).join('  ')}`);
-      section.append(placeholders);
-      if (tpl.required.length) {
-        section.append(el('p', 'mt-1 text-xs text-amber-700',
-          `${tpl.required.map((p: string) => `{{${p}}}`).join(', ')} has to stay in — without it this email does not do its job.`));
+      // Placeholder chips: click to insert. Required and block ones are marked.
+      section.append(el('p', 'mt-3 text-xs font-medium text-gray-700', T('admin.emailTemplates.placeholders')));
+      const chips = el('div', 'mt-1 flex flex-wrap gap-1');
+      let lastFocus: HTMLInputElement | HTMLTextAreaElement = bodyInput ?? subject;
+      subject.addEventListener('focus', () => { lastFocus = subject; });
+      bodyInput?.addEventListener('focus', () => { lastFocus = bodyInput!; });
+      for (const p of tpl.placeholders as string[]) {
+        const isReq = (tpl.required as string[]).includes(p);
+        const isBlock = (tpl.blocks as string[]).includes(p);
+        const chip = el('button', `px-2 py-1 rounded border text-xs font-mono ${isReq ? 'border-amber-400 bg-amber-50 text-amber-900 font-semibold' : 'border-gray-300 text-gray-700'}`) as HTMLButtonElement;
+        chip.type = 'button';
+        chip.textContent = `{{${p}}}`;
+        const marks = [isReq ? T('admin.emailTemplates.required') : '', isBlock ? T('admin.emailTemplates.block') : ''].filter(Boolean);
+        if (marks.length) chip.append(el('span', 'ml-1 font-sans font-normal text-gray-500', `· ${marks.join(' · ')}`));
+        chip.addEventListener('click', () => {
+          // A block never goes in the subject; the server would refuse it.
+          const target = isBlock && bodyInput ? bodyInput : lastFocus;
+          insertAt(target, `{{${p}}}`);
+        });
+        chips.append(chip);
       }
+      section.append(chips);
+      section.append(el('p', 'mt-1 text-xs text-gray-500', T('admin.emailTemplates.placeholdersHint')));
 
-      const row = el('div', 'mt-4 flex items-center gap-3');
-      const save = el('button', 'px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium', 'Save') as HTMLButtonElement;
+      const row = el('div', 'mt-4 flex flex-wrap items-center gap-3');
+      const save = el('button', 'px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium', T('admin.emailTemplates.save')) as HTMLButtonElement;
       save.type = 'button';
-      const reset = el('button', 'px-3 py-2 border border-gray-300 rounded-lg text-sm text-gray-700 hover:bg-gray-50', 'Use the built-in wording') as HTMLButtonElement;
+      save.dataset.action = 'save';
+      const reset = el('button', 'px-3 py-2 border border-gray-300 rounded-lg text-sm text-gray-700 hover:bg-gray-50', T('admin.emailTemplates.reset')) as HTMLButtonElement;
       reset.type = 'button';
+      reset.dataset.action = 'reset';
+      const previewBtn = el('button', 'px-3 py-2 border border-gray-300 rounded-lg text-sm text-gray-700 hover:bg-gray-50', T('admin.emailTemplates.preview')) as HTMLButtonElement;
+      previewBtn.type = 'button';
+      previewBtn.dataset.action = 'preview';
       const status = el('span', 'text-sm text-gray-600');
       status.setAttribute('role', 'status');
-      row.append(save, reset, status);
+      row.append(save, reset, previewBtn, status);
       section.append(row);
 
-      const previewWrap = el('div', 'mt-4 border-t border-gray-100 pt-4');
-      previewWrap.append(el('h3', 'text-xs font-semibold uppercase tracking-wide text-gray-500 mb-2', 'What arrives'));
-      const preview = el('pre', 'text-sm text-gray-800 bg-gray-50 rounded-lg p-4 whitespace-pre-wrap');
-      preview.textContent = `Subject: ${tpl.preview?.subject ?? ''}\n\n${tpl.preview?.text ?? ''}`;
-      previewWrap.append(preview);
-      section.append(previewWrap);
+      // Preview source and test send.
+      const tools = el('div', 'mt-3 grid gap-3 sm:grid-cols-2');
+      const orderWrap = el('div');
+      const orderId = `tpl-${tpl.id}-order`;
+      const orderLabel = el('label', 'block text-xs font-medium text-gray-700 mb-1', T('admin.emailTemplates.previewOrder'));
+      orderLabel.setAttribute('for', orderId);
+      const orderInput = document.createElement('input');
+      orderInput.id = orderId;
+      orderInput.type = 'text';
+      orderInput.className = 'w-full px-3 py-2 border border-gray-300 rounded-lg text-sm';
+      orderWrap.append(orderLabel, orderInput);
+      const testWrap = el('div');
+      const testId = `tpl-${tpl.id}-test`;
+      const testLabel = el('label', 'block text-xs font-medium text-gray-700 mb-1', T('admin.emailTemplates.testTo'));
+      testLabel.setAttribute('for', testId);
+      const testRow = el('div', 'flex gap-2');
+      const testInput = document.createElement('input');
+      testInput.id = testId;
+      testInput.type = 'email';
+      testInput.placeholder = T('admin.emailTemplates.testPlaceholder');
+      testInput.className = 'flex-1 min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm';
+      const testBtn = el('button', 'px-3 py-2 border border-gray-300 rounded-lg text-sm text-gray-700 hover:bg-gray-50', T('admin.emailTemplates.testSend')) as HTMLButtonElement;
+      testBtn.type = 'button';
+      testBtn.dataset.action = 'test';
+      testRow.append(testInput, testBtn);
+      testWrap.append(testLabel, testRow, el('p', 'mt-1 text-xs text-gray-500', T('admin.emailTemplates.testHint')));
+      tools.append(orderWrap, testWrap);
+      section.append(tools);
+
+      const preview = previewBlock();
+      preview.set(tpl.preview);
+      section.append(preview.box);
+
+      const draft = () => ({
+        id: tpl.id,
+        locale,
+        subject: subject.value,
+        body: bodyInput ? bodyInput.value : '',
+        order_number: orderInput.value.trim() || undefined,
+      });
 
       save.addEventListener('click', async () => {
         save.disabled = true;
-        status.textContent = 'Saving…';
-        const res = await fetch('/api/email-templates', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf() },
-          body: JSON.stringify({ id: tpl.id, subject: subject.value, body: bodyInput ? bodyInput.value : tpl.body }),
-        });
-        const json = await res.json().catch(() => null);
+        status.textContent = T('admin.emailTemplates.saving');
+        const { res, json, message } = await api('/api/email-templates', 'PUT', draft());
         save.disabled = false;
         if (!res.ok) {
           // The server's own message names the thing to fix.
-          status.textContent = json?.message || json?.error?.message || 'That could not be saved.';
+          status.textContent = message || T('admin.emailTemplates.saveFailed');
           return;
         }
-        status.textContent = 'Saved.';
-        preview.textContent = `Subject: ${json.data?.preview?.subject ?? ''}\n\n${json.data?.preview?.text ?? ''}`;
+        status.textContent = T('admin.emailTemplates.saved');
+        preview.set(json?.data?.preview ?? null);
+        if (!section.querySelector('[data-badge="customised"]')) {
+          const b = el('span', 'text-xs px-2 py-1 rounded-full bg-amber-100 text-amber-800', T('admin.emailTemplates.customised'));
+          b.dataset.badge = 'customised';
+          badges.append(b);
+        }
       });
 
       reset.addEventListener('click', async () => {
-        if (!confirm(`Go back to the built-in wording for "${tpl.label}"?`)) return;
+        if (!confirm(T('admin.emailTemplates.resetConfirm', { label }))) return;
         reset.disabled = true;
-        const res = await fetch(`/api/email-templates?id=${encodeURIComponent(tpl.id)}`, {
-          method: 'DELETE',
-          headers: { 'X-CSRF-Token': csrf() },
-        });
+        const { res } = await api(`/api/email-templates?id=${encodeURIComponent(tpl.id)}&locale=${encodeURIComponent(locale)}`, 'DELETE');
         reset.disabled = false;
-        if (res.ok) window.location.reload();
-        else status.textContent = 'That could not be reset.';
+        if (res.ok) load();
+        else status.textContent = T('admin.emailTemplates.resetFailed');
+      });
+
+      previewBtn.addEventListener('click', async () => {
+        previewBtn.disabled = true;
+        const { res, json, message } = await api('/api/email-templates/preview', 'POST', draft());
+        previewBtn.disabled = false;
+        if (!res.ok) { status.textContent = message || T('admin.emailTemplates.previewFailed'); return; }
+        status.textContent = '';
+        preview.set(json?.data?.preview ?? null);
+      });
+
+      testBtn.addEventListener('click', async () => {
+        testBtn.disabled = true;
+        status.textContent = T('admin.emailTemplates.testSending');
+        const { res, json, message } = await api('/api/email-templates/test', 'POST', { ...draft(), to: testInput.value.trim() || undefined });
+        testBtn.disabled = false;
+        status.textContent = res.ok
+          ? T('admin.emailTemplates.testSent', { to: json?.data?.to ?? '' })
+          : (message || T('admin.emailTemplates.testFailed'));
       });
 
       return section;
     }
 
-    (async () => {
-      const res = await fetch('/api/email-templates');
+    function renderLocaleBar(locales: string[], current: string) {
+      localeBar.replaceChildren(...locales.map((l) => {
+        const b = el('button', `px-3 py-1 rounded-full border text-sm ${l === current ? 'bg-gray-900 text-white border-gray-900' : 'border-gray-300 text-gray-700 hover:bg-gray-50'}`, langName(l)) as HTMLButtonElement;
+        b.type = 'button';
+        b.dataset.locale = l;
+        b.setAttribute('aria-pressed', String(l === current));
+        b.addEventListener('click', () => {
+          editingLocale = l;
+          const u = new URL(location.href);
+          u.searchParams.set('locale', l);
+          history.replaceState(null, '', u);
+          load();
+        });
+        return b;
+      }));
+    }
+
+    function renderLocaleSelect(data: any) {
+      const def = el('option', '', T('admin.emailTemplates.languageDefault', { language: langName(data.defaultEmailLocale) })) as HTMLOptionElement;
+      def.value = '';
+      const opts = (data.locales as string[]).map((l) => {
+        const o = el('option', '', langName(l)) as HTMLOptionElement;
+        o.value = l;
+        return o;
+      });
+      localeSelect.replaceChildren(def, ...opts);
+      localeSelect.value = data.emailLocaleSetting || '';
+    }
+
+    localeSave?.addEventListener('click', async () => {
+      localeSave.disabled = true;
+      const { res, message } = await api('/api/settings/update', 'POST', { email_locale: localeSelect.value });
+      localeSave.disabled = false;
+      if (!res.ok) { localeStatus.textContent = message || T('admin.emailTemplates.saveFailed'); return; }
+      const chosen = localeSelect.value || '';
+      editingLocale = '';
+      await load();
+      const effective = chosen || (localeSelect.dataset.effective ?? '');
+      localeStatus.textContent = T('admin.emailTemplates.languageSaved', { language: langName(effective) });
+    });
+
+    async function load() {
+      const q = editingLocale ? `?locale=${encodeURIComponent(editingLocale)}` : '';
+      const res = await fetch(`/api/email-templates${q}`);
       const json = await res.json().catch(() => null);
       if (!res.ok || !json?.data?.templates) {
-        errorBox.textContent = json?.message || 'Could not load the email templates.';
+        errorBox.textContent = json?.error?.message || json?.message || T('admin.emailTemplates.loadFailed');
         errorBox.classList.remove('hidden');
         list.replaceChildren();
         return;
       }
-      list.replaceChildren(...json.data.templates.map(card));
-    })();
+      errorBox.classList.add('hidden');
+      const data = json.data;
+      localeSelect.dataset.effective = data.emailLocale;
+      renderLocaleSelect(data);
+      renderLocaleBar(data.locales, data.locale);
+      list.replaceChildren(...data.templates.map((tpl: any) => card(tpl, data.locale)));
+    }
+
+    load();
   })();
 </script>

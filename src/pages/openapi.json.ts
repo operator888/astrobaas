@@ -137,7 +137,7 @@ export const GET: APIRoute = async ({ site, url }) => {
         },
       },
       downloadable: { type: 'boolean' },
-      downloads: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, url: { type: 'string', description: 'STAFF ONLY — absent for every other reader. `https://…`, `/…` (own public media) or `private:pf_<id>` (a file from POST /api/downloads/upload, served only through a buyer\'s signed link).' } } } },
+      downloads: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, size_bytes: { type: 'integer', description: 'The file size when known: measured by the server for a private file or own media; as supplied for an https file. Absent = unknown.' }, url: { type: 'string', description: 'STAFF ONLY — absent for every other reader. `https://…`, `/…` (own public media) or `private:pf_<id>` (a file from POST /api/downloads/upload, served only through a buyer\'s signed link).' } } } },
       download_limit: { type: ['integer', 'null'], description: 'Downloads per purchase. Absent/null = the shop default (downloads_limit_default); 0 = unlimited.' },
       download_expiry_days: { type: ['integer', 'null'], description: 'Days after payment the downloads work. Absent/null = the shop default (downloads_expiry_days_default, 90); 0 = never.' },
       status: { type: 'string', enum: ['active', 'draft', 'archived'] },
@@ -406,12 +406,22 @@ const ShippingMethod = {
   };
   const InvoiceDocument = {
     type: 'object',
-    description: 'A frozen, non-fiscal record of what an order charged (kind invoice) or what a refund gave back (kind credit_memo). Money in minor units of `currency`.',
+    description: 'A frozen record of what an order (or part of it) charged (kind invoice) or what a refund gave back (kind credit_memo). Money in minor units of `currency`. Its document `number` comes from exactly one authority: an issuer plugin, or core\'s gapless series when no issuer claims it (`number_source`).',
     properties: {
       id: { type: 'string' }, kind: { type: 'string', enum: ['invoice', 'credit_memo'] },
       order_id: { type: 'string' },
       status: { type: 'string', enum: ['draft', 'final', 'cancelled'] },
-      state: { type: 'string', enum: ['draft', 'final', 'cancelled', 'issuing', 'issued', 'issue_failed', 'issued_elsewhere'], description: 'Derived; present in the invoice-records responses.' },
+      state: { type: 'string', enum: ['draft', 'final', 'cancelled', 'issuing', 'issued', 'issue_failed', 'issued_elsewhere'], description: 'The issuer state. Derived; present in the invoice-records responses.' },
+      invoice_status: { type: 'string', enum: ['draft', 'issued', 'paid', 'cancelled', 'failed'], description: 'The lifecycle. Derived on read: a final invoice is `cancelled` when credited in full by a staff correction (its storno memo) and keeps its number; `failed` when its PDF archive could not be made (see archive_error).' },
+      document_number: { type: 'string', nullable: true, description: 'Derived: the number printed on the document (core\'s or the issuer\'s), or null when the record is not a document yet.' },
+      number: { type: 'string', description: 'The document number. Gapless per series when core numbers it.' },
+      number_source: { type: 'string', description: '`core`, or the id of the issuer whose number it is.' },
+      document_date: { type: 'string', format: 'date', description: 'The document date in the shop timezone (`shop_timezone`), frozen when core numbered it.' },
+      due_at: { type: 'string', format: 'date', description: 'Invoices: finalisation day + setting `invoice_due_days`.' },
+      paid_at: { type: 'string', description: 'Invoices: when it was paid — automatically when the order is, or by hand (action `pay`).' },
+      archive: { type: 'object', description: 'The PDF archived once at issue (write-once, private uploads). Served instead of a re-render.', properties: { ref: { type: 'string' }, sha256: { type: 'string' }, bytes: { type: 'integer' }, at: { type: 'string' } } },
+      archive_error: { type: 'object', description: 'Making the PDF failed; retried only when a person asks (action `archive`).', properties: { at: { type: 'string' }, reason: { type: 'string' } } },
+      sent: { type: 'array', items: { type: 'object', properties: { at: { type: 'string' }, to: { type: 'string' }, actor: { type: 'string', description: 'A user id, or `auto` when sent on issue.' } } } },
       trigger: { type: 'string', enum: ['paid', 'shipped', 'manual'] },
       created_at: { type: 'string' }, finalised_at: { type: 'string' },
       currency: { type: 'string' }, prices_include_tax: { type: 'boolean' },
@@ -420,6 +430,7 @@ const ShippingMethod = {
         kind: { type: 'string', enum: ['goods', 'shipping'] }, description: { type: 'string' }, qty: { type: 'integer' },
         net_cents: { type: 'integer' }, tax_rate_bp: { type: 'integer' }, tax_cents: { type: 'integer' }, total_cents: { type: 'integer' },
         invoice_line: { type: 'integer', description: 'Credit memos: the invoice-record line it credits.' },
+        order_line: { type: 'integer', description: 'Invoice goods lines: the order line (line_totals index) it bills. Absent on records from before partial invoicing (they bill the whole order).' },
         tax_treatment: { type: 'string', enum: ['standard', 'reverse-charge', 'export', 'exempt'], description: 'Frozen from the priced order at finalise. ABSENT means core cannot tell (e.g. a 0% line with nothing stamped) — never assume standard.' },
         tax_jurisdiction: { type: 'string', description: 'ISO country whose VAT table priced the line, when not the shop\'s own.' },
       } } },
@@ -431,6 +442,8 @@ const ShippingMethod = {
         id: { type: 'string' },
         status: { type: 'string', enum: ['issuing', 'issued', 'failed', 'declined'], description: 'declined: every issuer asked said "not mine"; the record is treated as with no issuer (state stays final).' },
         number: { type: 'string' }, identifiers: { type: 'object', additionalProperties: { type: 'string' } }, issued_at: { type: 'string' }, error: { type: 'string' }, attempted_at: { type: 'string' },
+        pdf: { type: 'object', description: 'The issuer\'s own PDF, served instead of core\'s.', properties: { url: { type: 'string' }, private_ref: { type: 'string' } } },
+        document_id: { type: 'string' },
         key: { type: 'string', description: 'The idempotency key of every attempt at this record.' },
         attempts: { type: 'integer' },
         retryable: { type: 'boolean', description: 'failed only: retried automatically, with backoff, at next_attempt_at.' },
@@ -439,7 +452,7 @@ const ShippingMethod = {
         late: { type: 'boolean', description: 'issued only: the success arrived after core stopped waiting.' },
       } },
       issued_externally: { type: 'object', properties: { at: { type: 'string' }, actor: { type: 'string' }, number: { type: 'string' } } },
-      internal_reference: { type: 'string', description: 'The shop\'s own bookkeeping counter. NOT an invoice number.' },
+      internal_reference: { type: 'string', description: 'LEGACY: the shop\'s own counter from before core numbering. NOT an invoice number; never written any more.' },
     },
   };
   const InvoiceRecordList = {
@@ -462,14 +475,15 @@ const ShippingMethod = {
       line: { type: 'integer', description: 'Index of the order line.' },
       product_id: { type: 'string' },
       name: { type: 'string' },
-      files: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, url: { type: 'string' } } }, description: 'Frozen at grant. A download prefers the product\'s current file of the same name.' },
+      files: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, url: { type: 'string' }, size_bytes: { type: 'integer' } } }, description: 'Frozen at grant. A download prefers the product\'s current file of the same name.' },
       download_limit: { type: ['integer', 'null'], description: 'null = unlimited.' },
       download_count: { type: 'integer' },
       expires_at: { type: ['string', 'null'], description: 'null = never.' },
       granted_at: { type: 'string' },
       revoked_at: { type: 'string' },
       revoked_reason: { type: 'string', enum: ['refunded', 'cancelled', 'staff', 'erased'] },
-      log: { type: 'array', description: 'The newest 50 downloads. `ip` is removed by an erasure.', items: { type: 'object', properties: { at: { type: 'string' }, file: { type: 'string' }, ip: { type: 'string' } } } },
+      log: { type: 'array', deprecated: true, description: 'LEGACY: the newest 50 downloads as orders stored them before the download log had its own collection. Not written any more; migration 18 moves it into the log. Read the order\'s `log` (GET /api/orders/{id}/downloads) instead.', items: { type: 'object', properties: { at: { type: 'string' }, file: { type: 'string' }, ip: { type: 'string' } } } },
+      last_download_at: { type: 'string', description: 'Time of the newest counted download (a summary; the download log has the history).' },
       state: { type: 'string', enum: ['active', 'expired', 'exhausted', 'revoked', 'inactive'], description: 'Derived on read. `inactive` = the order does not grant downloads right now.' },
       remaining: { type: ['integer', 'null'] },
     },
@@ -479,10 +493,33 @@ const ShippingMethod = {
     properties: {
       name: { type: 'string' },
       state: { type: 'string', enum: ['active', 'expired', 'exhausted', 'revoked', 'inactive'] },
-      files: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, href: { type: ['string', 'null'], description: 'A signed link to GET /api/downloads/{token}; null unless active. Never the file\'s location.' } } } },
+      files: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, href: { type: ['string', 'null'], description: 'A signed link to GET /api/downloads/{token}; null unless active. Never the file\'s location.' }, size_bytes: { type: 'integer', description: 'When known.' } } } },
       remaining: { type: ['integer', 'null'] },
       limit: { type: ['integer', 'null'] },
       expires_at: { type: ['string', 'null'] },
+    },
+  };
+  const DownloadLogRow = {
+    type: 'object',
+    description: 'One download attempt, served or refused, in the download log (its own collection; never in the change feed). Kept for downloads_log_retention_days (730), then purged. An erasure removes ip and ua and keeps the row.',
+    properties: {
+      id: { type: 'string', example: 'dlg_0123456789abcdef01234567' },
+      at: { type: 'string', description: 'ISO time of the attempt.' },
+      order_id: { type: 'string' },
+      entitlement_id: { type: 'string' },
+      line: { type: 'integer' },
+      product_id: { type: 'string' },
+      file: { type: 'string', description: 'The file\'s listed NAME — never its location.' },
+      file_index: { type: 'integer' },
+      outcome: { type: 'string', enum: ['success', 'expired', 'limit_reached', 'revoked', 'not_found', 'not_available', 'file_missing', 'busy'] },
+      ip: { type: 'string', description: 'The requester as the core rate limiter sees it.' },
+      ua: { type: 'string', description: 'User-Agent, at most 512 characters.' },
+      bytes: { type: 'integer', description: 'Bytes the response carried (a streamed private file). Absent for a redirect or a refusal.' },
+      delivery: { type: 'string', enum: ['stream', 'redirect'] },
+      source: { type: 'string', enum: ['migration'] },
+      erased_at: { type: 'string' },
+      order_number: { type: 'string', description: 'Report rows only.' },
+      item: { type: 'string', description: 'Report rows only: the order line\'s name.' },
     },
   };
   const OrderTagList = {
@@ -527,7 +564,7 @@ const ShippingMethod = {
       securitySchemes: {
         bearerApiKey: { type: 'http', scheme: 'bearer', description: 'API key minted at POST /api/keys.' },
       },
-      schemas: { Post, Product, Order, OrderTagList, OrderAttribution, AttributionReport, DownloadEntitlement, BuyerDownload, InvoiceDocument, InvoiceRecordList, OrderTimelineItem, Address, ShippingMethod, Coupon, DeepHealth, RedirectRule, NotFoundRecord, ContentTypeDef },
+      schemas: { Post, Product, Order, OrderTagList, OrderAttribution, AttributionReport, DownloadEntitlement, BuyerDownload, DownloadLogRow, InvoiceDocument, InvoiceRecordList, OrderTimelineItem, Address, ShippingMethod, Coupon, DeepHealth, RedirectRule, NotFoundRecord, ContentTypeDef },
     },
     paths: {
       '/api/posts': {
@@ -583,32 +620,80 @@ const ShippingMethod = {
       },
       '/api/email-templates': {
         get: {
-          summary: 'The email templates plus whatever this install has customised, each with a server-rendered preview (C-112). Admin only: these emails carry password resets and sign-in links, so rewording them is the ability to phrase a phishing message in the site\u2019s own voice from the site\u2019s own address.',
+          summary: 'The email templates in one email language, plus which languages each is customised in, each with a preview rendered by the real email builder (C-112). Admin only: these emails carry password resets and sign-in links, so rewording them is the ability to phrase a phishing message in the site\u2019s own voice from the site\u2019s own address. `locale` defaults to the email language (`email_locale`, else the site default, else English).',
+          parameters: [{ name: 'locale', in: 'query', schema: { type: 'string' }, description: 'An email language: en, el, de, or a configured site locale.' }],
           responses: {
-            '200': ok({ type: 'object', properties: { templates: { type: 'array', items: { type: 'object' } } } }),
+            '200': ok({ type: 'object', properties: {
+              locale: { type: 'string' }, emailLocale: { type: 'string' }, emailLocaleSetting: { type: 'string' },
+              defaultEmailLocale: { type: 'string' }, locales: { type: 'array', items: { type: 'string' } },
+              templates: { type: 'array', items: { type: 'object', properties: {
+                id: { type: 'string' }, placeholders: { type: 'array', items: { type: 'string' } },
+                required: { type: 'array', items: { type: 'string' } }, blocks: { type: 'array', items: { type: 'string' } },
+                subject: { type: 'string' }, body: { type: 'string' }, customised: { type: 'boolean' },
+                customisedLocales: { type: 'array', items: { type: 'string' } }, builtinLocale: { type: 'string' },
+                storedProblem: { type: 'string', nullable: true },
+                preview: { type: 'object', properties: { subject: { type: 'string' }, text: { type: 'string' }, html: { type: 'string' } } },
+              } } },
+            } }),
             '403': errRes('Not an admin'),
           },
         },
         put: {
-          summary: 'Save one template\u2019s wording. Validated by the SAME function the renderer validates with, so "it saved" and "it will be used" cannot come apart. A body missing a REQUIRED placeholder is refused with the reason \u2014 a password reset without its link sends, looks fine, and is useless.',
+          summary: 'Save one template\u2019s wording in one language (stored as `email_template_<id>.<locale>`). Validated by the SAME function the renderer validates with, so "it saved" and "it will be used" cannot come apart. A body missing a REQUIRED placeholder is refused with the reason \u2014 a password reset without its link, or a confirmation without `{{order_lines}}`, sends, looks fine, and is useless. Block placeholders (items, totals, payment details) may not go in the subject.',
           requestBody: {
             required: true,
-            content: { 'application/json': { schema: { type: 'object', required: ['id', 'subject'], properties: { id: { type: 'string' }, subject: { type: 'string' }, body: { type: 'string' } } } } },
+            content: { 'application/json': { schema: { type: 'object', required: ['id', 'subject'], properties: { id: { type: 'string' }, locale: { type: 'string', description: 'Default: the current email language.' }, subject: { type: 'string' }, body: { type: 'string' } } } } },
           },
           responses: {
-            '200': ok({ type: 'object', properties: { id: { type: 'string' }, preview: { type: 'object' } } }),
-            '400': errRes('Empty, over-long, a line break in the subject, an unknown placeholder, or a missing required one'),
+            '200': ok({ type: 'object', properties: { id: { type: 'string' }, locale: { type: 'string' }, preview: { type: 'object' } } }),
+            '400': errRes('Empty, over-long, a line break in the subject, an unknown placeholder, a block in the subject, a missing required one, or an unknown language'),
             '403': errRes('Not an admin'),
             '404': errRes('No such template'),
           },
         },
         delete: {
-          summary: 'Go back to the built-in wording. Clears the stored override rather than writing a copy of the default, so a later improvement to the built-in text reaches this install.',
-          parameters: [{ name: 'id', in: 'query', required: true, schema: { type: 'string' } }],
+          summary: 'Go back to the built-in wording for one language. Clears the stored row rather than writing a copy of the default, so a later improvement to the built-in text reaches this install.',
+          parameters: [
+            { name: 'id', in: 'query', required: true, schema: { type: 'string' } },
+            { name: 'locale', in: 'query', schema: { type: 'string' }, description: 'Default: the current email language.' },
+          ],
           responses: {
-            '200': ok({ type: 'object', properties: { id: { type: 'string' }, subject: { type: 'string' }, body: { type: 'string' } } }),
+            '200': ok({ type: 'object', properties: { id: { type: 'string' }, locale: { type: 'string' }, subject: { type: 'string' }, body: { type: 'string' } } }),
+            '400': errRes('Unknown language'),
             '403': errRes('Not an admin'),
             '404': errRes('No such template'),
+          },
+        },
+      },
+      '/api/email-templates/preview': {
+        post: {
+          summary: 'Render a template \u2014 the unsaved draft when `subject`/`body` are sent, the stored one otherwise \u2014 against the sample order or a real one by `order_number`, through the same builder as the real email. A draft that would be refused on save is refused here with the same message. Admin only.',
+          requestBody: {
+            required: true,
+            content: { 'application/json': { schema: { type: 'object', required: ['id'], properties: { id: { type: 'string' }, locale: { type: 'string' }, subject: { type: 'string' }, body: { type: 'string' }, order_number: { type: 'string' } } } } },
+          },
+          responses: {
+            '200': ok({ type: 'object', properties: { id: { type: 'string' }, locale: { type: 'string' }, preview: { type: 'object', properties: { subject: { type: 'string' }, text: { type: 'string' }, html: { type: 'string' } } } } }),
+            '400': errRes('The draft would be refused on save, or an unknown language'),
+            '403': errRes('Not an admin'),
+            '404': errRes('No such template, or no such order'),
+          },
+        },
+      },
+      '/api/email-templates/test': {
+        post: {
+          summary: 'Render exactly what the preview renders and send it through `deliverEmail` (the same transport, Reply-To rules and email log as real mail) to `to`, or to the signed-in admin. The subject is prefixed "[Test]" in the email\u2019s language. Admin only; 10 test sends per admin per hour.',
+          requestBody: {
+            required: true,
+            content: { 'application/json': { schema: { type: 'object', required: ['id'], properties: { id: { type: 'string' }, locale: { type: 'string' }, subject: { type: 'string' }, body: { type: 'string' }, order_number: { type: 'string' }, to: { type: 'string', format: 'email' } } } } },
+          },
+          responses: {
+            '200': ok({ type: 'object', properties: { id: { type: 'string' }, locale: { type: 'string' }, to: { type: 'string' }, sent: { type: 'boolean' } } }),
+            '400': errRes('Not one usable address, or the draft would be refused on save'),
+            '403': errRes('Not an admin'),
+            '404': errRes('No such template, or no such order'),
+            '429': errRes('Ten test sends this hour'),
+            '503': errRes('The mail transport refused the message'),
           },
         },
       },
@@ -2038,19 +2123,29 @@ const ShippingMethod = {
       '/api/orders/{id}/downloads': {
         get: {
           summary: 'One order\'s download entitlements, with the download log (staff only)',
+          description: '`log` is the order\'s history from the download log: every attempt, newest first, with outcome, file name, IP, User-Agent and bytes. `log_next_cursor` pages to older rows.',
           security: [{ bearerApiKey: [] }],
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'log_limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 1000, default: 200 } },
+            { name: 'log_cursor', in: 'query', schema: { type: 'string' }, description: 'From log_next_cursor.' },
+          ],
           responses: {
-            '200': ok({ type: 'object', properties: { id: { type: 'string' }, entitlements: { type: 'array', items: { $ref: '#/components/schemas/DownloadEntitlement' } } } }),
+            '200': ok({ type: 'object', properties: { id: { type: 'string' }, entitlements: { type: 'array', items: { $ref: '#/components/schemas/DownloadEntitlement' } }, log: { type: 'array', items: { $ref: '#/components/schemas/DownloadLogRow' } }, log_next_cursor: { type: ['string', 'null'] } } }),
+            '400': errRes('log_cursor is not one this API issued (downloads.invalid_cursor)'),
             '401': errRes('Not signed in'),
             '403': errRes('Your role cannot view orders'),
             '404': errRes('No such order'),
           },
         },
         post: {
-          summary: 'Revoke, restore or reset an entitlement, or grant what a paid order is owed (commerce write)',
+          summary: 'Revoke, restore, reset or extend an entitlement; grant what a paid order is owed; resend the download links (commerce write)',
           description:
-            '`{ "action": "revoke" | "restore" | "reset", "entitlement_id": "ent_…" }`, or `{ "action": "grant" }`. '
+            '`{ "action": "revoke" | "restore" | "reset", "entitlement_id": "ent_…" }`, '
+            + '`{ "action": "extend", "entitlement_id": "ent_…", "days"?: 1–3650, "downloads"?: 1–10000 }` (days are added to the later of now and the '
+            + 'current expiry; downloads to the per-file limit; an entitlement with no expiry or no limit has nothing to extend there), '
+            + '`{ "action": "resend" }` (emails the buyer a fresh receipt link whose downloads section mints fresh signed links — never the counted links '
+            + 'themselves, which mail scanners would spend; same per-recipient hourly budget as the automatic email), or `{ "action": "grant" }`. '
             + 'reset puts the count back to 0 and keeps the log. restore undoes any revocation; the download '
             + 'still requires the order to be processing or completed. grant creates entitlements for an order '
             + 'that reached a paid status without them (an import, an order older than this feature) and emails the buyer. Audited.',
@@ -2058,15 +2153,50 @@ const ShippingMethod = {
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           requestBody: {
             required: true,
-            content: { 'application/json': { schema: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['revoke', 'restore', 'reset', 'grant'] }, entitlement_id: { type: 'string' } } } } },
+            content: { 'application/json': { schema: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['revoke', 'restore', 'reset', 'grant', 'extend', 'resend'] }, entitlement_id: { type: 'string' }, days: { type: 'integer', minimum: 1, maximum: 3650 }, downloads: { type: 'integer', minimum: 1, maximum: 10000 } } } } },
           },
           responses: {
             '200': ok({ type: 'object', properties: { id: { type: 'string' }, entitlements: { type: 'array', items: { $ref: '#/components/schemas/DownloadEntitlement' } } } }),
             '403': errRes('Commerce write permission required'),
             '404': errRes('No such order or entitlement'),
-            '409': errRes('The order was erased'),
-            '422': errRes('Unknown action or missing entitlement_id (downloads.invalid_action)'),
-            '503': errRes('The order was changed by others on every attempt; safe to retry'),
+            '409': errRes('The order was erased, or (resend) has no active downloads'),
+            '422': errRes('Unknown action, missing entitlement_id (downloads.invalid_action), bad extend values (downloads.invalid_extend), or (resend) no email address / no public site URL'),
+            '429': errRes('resend: this address was sent its download links too often this hour'),
+            '503': errRes('The order was changed by others on every attempt (safe to retry), or the email could not be sent'),
+          },
+        },
+      },
+      '/api/orders/downloads': {
+        get: {
+          summary: 'The downloads report: every download attempt, filtered (staff who can read orders)',
+          description:
+            'Rows from the download log, newest first, paged by `cursor`. Filters: `from`/`to` (YYYY-MM-DD, `to` inclusive of that day, or an ISO time), '
+            + '`product_id`, `customer` (email or customer id; orders matched by either), `order` (id or number), `outcome`. '
+            + 'A filter present but unusable is a 400 (downloads.invalid_filter), never "match everything"; so is a customer with more than 500 orders with downloads. '
+            + '`format=csv` returns every matching row (at most 50,000; X-Truncated: true beyond) as a CSV attachment, formula-defused.',
+          security: [{ bearerApiKey: [] }],
+          parameters: [
+            { name: 'from', in: 'query', schema: { type: 'string' } },
+            { name: 'to', in: 'query', schema: { type: 'string' } },
+            { name: 'product_id', in: 'query', schema: { type: 'string' } },
+            { name: 'customer', in: 'query', schema: { type: 'string' } },
+            { name: 'order', in: 'query', schema: { type: 'string' } },
+            { name: 'outcome', in: 'query', schema: { type: 'string', enum: ['success', 'expired', 'limit_reached', 'revoked', 'not_found', 'not_available', 'file_missing', 'busy'] } },
+            { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 1000, default: 100 } },
+            { name: 'cursor', in: 'query', schema: { type: 'string' } },
+            { name: 'format', in: 'query', schema: { type: 'string', enum: ['csv'] } },
+          ],
+          responses: {
+            '200': {
+              description: 'A page of rows (meta.next_cursor, meta.counts by outcome, meta.total), or with format=csv a text/csv attachment',
+              content: {
+                'application/json': { schema: { type: 'object', properties: { success: { type: 'boolean' }, data: { type: 'array', items: { $ref: '#/components/schemas/DownloadLogRow' } }, meta: { type: 'object', properties: { next_cursor: { type: ['string', 'null'] }, counts: { type: 'object', additionalProperties: { type: 'integer' } }, total: { type: 'integer' } } } } } },
+                'text/csv': { schema: { type: 'string' } },
+              },
+            },
+            '400': errRes('A filter was present but unusable (downloads.invalid_filter)'),
+            '401': errRes('Not signed in'),
+            '403': errRes('Your role cannot view orders'),
           },
         },
       },
@@ -2095,7 +2225,8 @@ const ShippingMethod = {
             + '(compare-and-set) before anything is sent. A private file is streamed as an attachment; an https '
             + 'or own-media file is a 302 to it — that URL is then visible to the buyer. HEAD checks the link '
             + 'and does not count. Refusals carry error.reason downloads.link_invalid | not_available | '
-            + 'revoked | expired | limit_reached | file_missing | busy.',
+            + 'revoked | expired | limit_reached | file_missing | busy. Every attempt with a correctly signed link, served or refused, '
+            + 'is a row in the download log (see GET /api/orders/downloads); a forged or expired signature is not.',
           parameters: [{ name: 'token', in: 'path', required: true, schema: { type: 'string' } }],
           responses: {
             '200': { description: 'The file (private uploads), Content-Disposition: attachment', content: { 'application/octet-stream': { schema: { type: 'string', format: 'binary' } } } },
@@ -2224,12 +2355,13 @@ const ShippingMethod = {
       },
       '/api/orders/{id}/invoice-records': {
         get: {
-          summary: 'An order\'s invoice and credit-memo records (staff only)',
+          summary: 'An order\'s invoices and credit memos (staff only)',
           description:
-            'Frozen, NON-FISCAL records: the lines, the VAT per rate, both parties with the buyer\'s VAT id, '
-            + 'as charged. Each carries a `state`: draft, final, issuing, issued (with the issuer\'s number), '
-            + 'issue_failed (with the issuer\'s message), issued_elsewhere or cancelled. AstroBaaS is not a '
-            + 'fiscal device: the only document number a record carries is the one an issuer plugin returned.',
+            'Frozen records: the lines, the VAT per rate, both parties with the buyer\'s VAT id, as charged. '
+            + 'Each carries `state` (issuer state), `invoice_status` (draft, issued, paid, cancelled, failed) and '
+            + '`document_number`. Also `remaining` (what no invoice bills yet — partial invoicing) and `refunds` '
+            + '(each ledger refund with the memos that credit it). The plans\' /api/admin/orders/{id}/invoices is '
+            + 'this route. AstroBaaS never reports to a tax authority itself.',
           security: [{ bearerApiKey: [] }],
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           responses: {
@@ -2239,11 +2371,15 @@ const ShippingMethod = {
           },
         },
         post: {
-          summary: 'Create, finalise, cancel, credit or mark an invoice record (admin)',
+          summary: 'Create, finalise, cancel, pay, email or archive an invoice (admin)',
           description:
-            '`action` (default `create`): `create` a record by hand (`finalise: true` makes it final; while the '
-            + 'order has a live record nothing is created and that record is returned), `finalise` or `cancel` a '
-            + 'draft, `credit` a final record in full (a correction — no money moves; then create a new one), '
+            '`action` (default `create`): `create` an invoice by hand (`finalise: true` makes it final; `lines: '
+            + '[{ line, qty }]` and `shipping` make a PARTIAL invoice, otherwise everything not yet invoiced; while '
+            + 'a draft exists, or nothing is left, that record is returned), `finalise` a draft, `cancel` a draft — or '
+            + 'a FINAL invoice, which is cancelled by a storno credit memo and KEEPS its number, `pay` (mark a final '
+            + 'invoice paid), `email` (send it to the buyer with the PDF attached), `archive` (make the PDF again '
+            + 'after a failure), `sync` (make a missing record or credit memo now), '
+            + '`credit` a final record in full (a correction — no money moves; then create a new one), '
             + '`issued_externally` (issued on the shop\'s POS or elsewhere, `number` optional — no issuer is ever '
             + 'called for it), `issue` (send to the issuer again after a failure). A final record is never edited. '
             + 'Two concurrent finalisations make ONE final record. Records are also made by themselves on '
@@ -2253,9 +2389,11 @@ const ShippingMethod = {
           requestBody: {
             required: true,
             content: { 'application/json': { schema: { type: 'object', properties: {
-              action: { type: 'string', enum: ['create', 'finalise', 'cancel', 'credit', 'issued_externally', 'issue'] },
-              record_id: { type: 'string', description: 'Required for every action but create.' },
+              action: { type: 'string', enum: ['create', 'finalise', 'cancel', 'credit', 'pay', 'email', 'archive', 'issued_externally', 'issue', 'sync'] },
+              record_id: { type: 'string', description: 'Required for every action but create and sync.' },
               finalise: { type: 'boolean' },
+              lines: { type: 'array', description: 'create only: a partial invoice of these order lines (line_totals index) and quantities.', items: { type: 'object', required: ['line', 'qty'], properties: { line: { type: 'integer' }, qty: { type: 'integer', minimum: 1 } } } },
+              shipping: { type: 'boolean', description: 'create only: bill the delivery charge on this invoice (default: yes when `lines` is absent).' },
               number: { type: 'string', maxLength: 100, description: 'issued_externally only: the document number it was issued with.' },
             } } } },
           },
@@ -2274,16 +2412,81 @@ const ShippingMethod = {
           summary: 'One invoice or credit-memo record as a PDF',
           description:
             'Staff may open any record. A buyer opens a FINAL record of their own order with `?token=`, the '
-            + 'receipt token from the confirmation email; anything else is a 404. Without an issuer the PDF says '
-            + 'it is not a tax document and prints no document number; an internal reference, if the shop uses '
-            + 'one, is labelled as not an invoice number.',
+            + 'receipt token from the confirmation email; anything else is a 404. The bytes are the issuer\'s own '
+            + 'PDF when it gave one (a URL is a 302), else the ARCHIVE written at issue (checked against its '
+            + 'SHA-256; a mismatch is a 500, never a re-render), else a render of the record — which, with no '
+            + 'number, says it is not a tax document. Header `X-Invoice-Source`: archive, issuer or render.',
           parameters: [
             { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: '`<order id>.inv-<n>` or `<order id>.cm-<n>`' },
             { name: 'token', in: 'query', required: false, schema: { type: 'string' } },
           ],
           responses: {
             '200': { description: 'The PDF', content: { 'application/pdf': { schema: { type: 'string', format: 'binary' } } } },
+            '302': { description: 'The issuer\'s PDF lives at a URL' },
             '404': { description: 'No such record, or not yours to see' },
+            '500': { description: 'The archived PDF is missing or does not match its checksum' },
+          },
+        },
+      },
+      '/api/admin/invoices': {
+        get: {
+          summary: 'Every invoice and credit memo, filtered — for the Invoices screen and tax reporting (staff)',
+          description:
+            'Filters: `status` (draft, issued, paid, cancelled, failed; comma-separated), `kind` (invoice, credit_memo), '
+            + '`from` / `to` (YYYY-MM-DD, inclusive, on the document date in the shop timezone `shop_timezone`; `start_date` / `end_date` too), `q` (document '
+            + 'number, order number or record id). `format=csv` returns the whole filtered list as CSV (a credit memo\'s '
+            + 'amounts negative). JSON is paged (`page`, `per_page` ≤ 200) with `totals_by_currency`.',
+          security: [{ bearerApiKey: [] }],
+          parameters: [
+            { name: 'status', in: 'query', schema: { type: 'string' } }, { name: 'kind', in: 'query', schema: { type: 'string' } },
+            { name: 'from', in: 'query', schema: { type: 'string', format: 'date' } }, { name: 'to', in: 'query', schema: { type: 'string', format: 'date' } },
+            { name: 'q', in: 'query', schema: { type: 'string' } }, { name: 'format', in: 'query', schema: { type: 'string', enum: ['json', 'csv'] } },
+            { name: 'page', in: 'query', schema: { type: 'integer' } }, { name: 'per_page', in: 'query', schema: { type: 'integer' } },
+          ],
+          responses: {
+            '200': { description: 'The list (JSON: `invoices`, `totals_by_currency`, meta.total) or CSV', content: { 'text/csv': { schema: { type: 'string' } } } },
+            '403': errRes('Your role cannot view invoices'),
+            '422': errRes('A filter that is not one (invoices.invalid)'),
+          },
+        },
+      },
+      '/api/admin/invoices/{id}': {
+        get: {
+          summary: 'One invoice or credit memo, with its PDF and print views (staff)',
+          security: [{ bearerApiKey: [] }],
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: '`<order id>.inv-<n>` or `<order id>.cm-<n>`' }],
+          responses: {
+            '200': ok({ type: 'object', properties: { record: { $ref: '#/components/schemas/InvoiceDocument' }, summary: { type: 'object' }, order: { type: 'object' }, pdf_url: { type: 'string' }, print_url: { type: 'string' }, thermal_url: { type: 'string' } } }),
+            '404': errRes('No such record'),
+          },
+        },
+      },
+      '/api/admin/invoices/{id}/status': {
+        patch: {
+          summary: 'Mark an invoice paid, or cancel it (admin)',
+          description: '`{ "status": "paid" | "cancelled" }`. Cancelling a FINAL invoice issues a storno credit memo; the invoice keeps its number and archived PDF. There is no way back and no edit.',
+          security: [{ bearerApiKey: [] }],
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['status'], properties: { status: { type: 'string', enum: ['paid', 'cancelled'] } } } } } },
+          responses: {
+            '200': ok({ type: 'object', properties: { record: { $ref: '#/components/schemas/InvoiceDocument' } } }),
+            '403': errRes('Administrator only'),
+            '404': errRes('No such invoice'),
+            '409': errRes('Not allowed in its state (invoices.conflict)'),
+            '422': errRes('status must be paid or cancelled (invoices.invalid)'),
+          },
+        },
+      },
+      '/api/admin/invoices/{id}/email': {
+        post: {
+          summary: 'Email an invoice or credit memo to its buyer, PDF attached (admin)',
+          security: [{ bearerApiKey: [] }],
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            '200': ok({ type: 'object', properties: { id: { type: 'string' }, sent_to: { type: 'string' }, sent: { type: 'array', items: { type: 'object' } } } }),
+            '403': errRes('Administrator only'),
+            '404': errRes('No such record'),
+            '409': errRes('A draft, no buyer address, a bad archive, or the mail server refused (invoices.conflict)'),
           },
         },
       },
@@ -3331,6 +3534,52 @@ const ShippingMethod = {
           },
         },
       },
+      '/api/settings/password-policy': {
+        get: {
+          summary: 'The staff password policy (admin)',
+          description:
+            'Minimum length, optional composition rules, the common-password and email checks, and how many recent '
+            + 'passwords may not be reused. Applies to staff accounts when a password is SET (create, change, reset, '
+            + 'the shell scripts); existing passwords keep working. Also returns the defaults and the allowed ranges.',
+          security: [{ bearerApiKey: [] }],
+          responses: { '200': ok({ type: 'object' }), '403': errRes('Admin only') },
+        },
+        patch: {
+          summary: 'Change the staff password policy (admin; audited)',
+          description:
+            'Partial update: send only the fields that change. Unknown fields and out-of-range values are refused '
+            + 'with 422. Every change is recorded in the audit log as settings.password_policy.update with its old '
+            + 'and new values. The generic settings route refuses this key.',
+          security: [{ bearerApiKey: [] }],
+          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', additionalProperties: false, properties: {
+            min_length: { type: 'integer', minimum: 8, maximum: 128 },
+            require_uppercase: { type: 'boolean' },
+            require_lowercase: { type: 'boolean' },
+            require_numbers: { type: 'boolean' },
+            require_special: { type: 'boolean' },
+            common_passwords_check: { type: 'boolean' },
+            no_email_in_password: { type: 'boolean' },
+            history_count: { type: 'integer', minimum: 0, maximum: 24, description: 'Recent passwords (the current one included) that may not be chosen again; 0 turns the check off.' },
+          } } } } },
+          responses: { '200': ok({ type: 'object' }), '403': errRes('Admin only'), '422': errRes('Invalid policy field') },
+        },
+      },
+      '/api/users/password-check': {
+        post: {
+          summary: 'Check a candidate password against the policy (signed-in staff; changes nothing)',
+          description:
+            'Returns `ok`, the list of `problems` ({code, message}) and a 0–4 `strength` estimate for a meter. '
+            + 'Checked against the caller\'s own email, or — for an admin — another account\'s (`user_id`) or a '
+            + 'new account\'s (`email`). Reuse of a recent password is NOT checked here; that is answered '
+            + 'only when a password is actually set, by its owner, so this route never returns the `reused` or '
+            + '`reuse_throttled` codes.',
+          security: [{ bearerApiKey: [] }],
+          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['password'], properties: {
+            password: { type: 'string' }, user_id: { type: 'string' }, email: { type: 'string' },
+          } } } } },
+          responses: { '200': ok({ type: 'object' }), '401': errRes('Not signed in') },
+        },
+      },
       '/api/audit': {
         get: {
           summary: 'Security audit log (admin; most recent first)',
@@ -3386,8 +3635,9 @@ const ShippingMethod = {
       '/api/auth/reset': {
         post: {
           summary: 'Complete a password reset with an emailed token',
+          description: 'The new password must meet the staff password policy (see /api/settings/password-policy), including not reusing a recent password; a refusal is 422 with `error.details.problems` ({code, message}). Reuse is checked only for a password that passes every other rule, at most 10 times per account per 15 minutes; beyond that the code is `reuse_throttled` (never `reused`) and the password is not set. The link stays valid after a refusal.',
           requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', properties: { token: { type: 'string' }, password: { type: 'string' } }, required: ['token', 'password'] } } } },
-          responses: { '200': ok({ type: 'null' }), '400': { description: 'Invalid or expired token' } },
+          responses: { '200': ok({ type: 'null' }), '400': { description: 'Invalid or expired token' }, '422': errRes('The password does not meet the password policy') },
         },
       },
       '/api/auth/magic-link': {

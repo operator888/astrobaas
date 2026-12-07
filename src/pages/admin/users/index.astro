@@ -3,6 +3,8 @@ import AdminLayout from '../../../layouts/AdminLayout.astro';
 import { LocalDB } from '../../../lib/localdb';
 import { toPublicUser } from '../../../lib/auth';
 import { ROLES } from '../../../core/models';
+import { loadPasswordPolicy } from '../../../lib/password-change';
+import PasswordMeter from '../../../components/PasswordMeter.astro';
 import {
   CAPABILITIES, CAPABILITY_LABELS, ALL_ROLES, EDITABLE_ROLES,
   ROLE_OVERRIDES_SETTING, normaliseOverrides, effectiveCapabilities,
@@ -51,6 +53,10 @@ const labelled = (key: string, fallback: string) => {
 };
 const roleLabel = (r: string) => labelled(`admin.users.role.${r}`, capitalise(r));
 const statusLabel = (v: string) => labelled(`admin.users.status.${v}`, capitalise(v));
+
+// The password policy's minimum, for the form's wording and pre-check; the
+// server enforces the whole policy (lib/password-change.ts).
+const passwordPolicy = await loadPasswordPolicy();
 ---
 
 <AdminLayout title={t('admin.users.title')}>
@@ -61,12 +67,15 @@ const statusLabel = (v: string) => labelled(`admin.users.status.${v}`, capitalis
         <h1 class="text-3xl font-bold text-gray-900">{t('admin.users.title')}</h1>
         <p class="text-gray-600 mt-2">{t('admin.users.subtitle')}</p>
       </div>
+      <div class="flex items-center gap-3">
+      <a href="/admin/users/password-policy" class="text-sm font-medium text-blue-700 hover:text-blue-900 underline">{t('admin.users.passwordPolicyLink')}</a>
       <button id="add-user-btn" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg font-medium transition-colors duration-200 flex items-center">
         <svg class="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6m0 0v6m0-6h6m-6 0H6"/>
         </svg>
         {t('admin.users.addUser')}
       </button>
+      </div>
     </div>
 
     <!-- Stats Cards -->
@@ -294,9 +303,10 @@ const statusLabel = (v: string) => labelled(`admin.users.status.${v}`, capitalis
             </select>
           </div>
 
-          <div id="password-field">
+          <div id="password-field" data-min-length={passwordPolicy.min_length}>
             <label for="user-password" class="block text-sm font-medium text-gray-700 mb-2">{t('admin.users.fieldPassword')}</label>
-            <input type="password" id="user-password" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent" />
+            <input type="password" id="user-password" autocomplete="new-password" aria-describedby="user-password-meter" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent" />
+            <PasswordMeter id="user-password-meter" />
           </div>
           
           <div class="flex justify-end space-x-3 pt-4">
@@ -369,6 +379,23 @@ const statusLabel = (v: string) => labelled(`admin.users.status.${v}`, capitalis
   // @ts-nocheck
   import { api } from '../../../lib/apiClient';
   import { flash as sharedFlash } from '../../../lib/admin-ui';
+  import { attachPasswordMeter } from '../../../lib/password-meter';
+
+  // The new user's password, checked live against the policy and against the
+  // email typed above it (the account does not exist yet).
+  {
+    const pwInput = document.getElementById('user-password');
+    const meter = document.getElementById('user-password-meter');
+    if (pwInput && meter) {
+      attachPasswordMeter(pwInput, meter, async (password) => {
+        const res = await api.post('/api/users/password-check', {
+          password,
+          email: document.getElementById('user-email')?.value.trim() ?? '',
+        });
+        return res.ok ? res.data : null;
+      });
+    }
+  }
 
   /**
    * The capability matrix (C-138).
@@ -502,9 +529,12 @@ const statusLabel = (v: string) => labelled(`admin.users.status.${v}`, capitalis
         deleteBtn.closest('.user-row')?.remove();
       } else if (resetBtn) {
         const userId = resetBtn.dataset.userId;
-        const newPwd = prompt(window.t('admin.users.promptNewPassword'));
+        const min = Number(document.getElementById('password-field')?.dataset.minLength) || 12;
+        const newPwd = prompt(window.t('admin.users.promptNewPassword', { min }));
         if (!newPwd) return;
-        if (newPwd.length < 8) return this.showNotification(window.t('admin.users.passwordTooShort'), 'error');
+        // A courtesy pre-check; the server applies the whole policy and its
+        // refusal (every problem, in one sentence) is shown below.
+        if ([...newPwd].length < min) return this.showNotification(window.t('admin.users.passwordTooShort', { min }), 'error');
         const res = await api.post('/api/users/update', { id: userId, password: newPwd });
         if (!res.ok) return this.showNotification(window.t('admin.users.resetFailed', { error: res.error }), 'error');
         this.showNotification(window.t('admin.users.passwordUpdated'), 'success');
@@ -612,7 +642,6 @@ const statusLabel = (v: string) => labelled(`admin.users.status.${v}`, capitalis
     new UserManager();
   });
 </script>
-</AdminLayout>
 
 <script>
   /**

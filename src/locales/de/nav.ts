@@ -12,6 +12,7 @@ export const nav = {
   'admin.nav.media': 'Medien',
   'admin.nav.products': 'Produkte',
   'admin.nav.orders': 'Bestellungen',
+  'admin.nav.invoices': 'Rechnungen',
   'admin.nav.customers': 'Kunden',
   'admin.nav.messages': 'Nachrichten',
   'admin.nav.themes': 'Designs',

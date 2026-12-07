@@ -28,18 +28,12 @@ import { EU_COUNTRIES } from './lib/tax';
 import { startLexwareImport, importContactsCsv } from './lib/importer';
 import { contactDisplayName, addDays, addMonths } from './lib/format';
 import type { BankTransaction, Contact, DocumentType, Expense, FinanceDocument } from './lib/types';
-import { portalCsp, renderPortal } from './lib/portal';
+import { PORTAL_NOT_FOUND, portalCsp, renderPortal } from './lib/portal';
 import { fullExport, integrityReport } from './lib/safety';
 import { getRequest, listRequests, requestToQuote, updateRequest, upsertRequest } from './lib/requests';
 
 const P = '/api/plugin/finance';
 
-const PORTAL_ERRORS: Record<string, string> = {
-  answered: 'Dieses Angebot wurde bereits beantwortet.',
-  expired: 'Dieses Angebot ist abgelaufen.',
-  name: 'Bitte geben Sie Ihren Namen an, um das Angebot anzunehmen.',
-  invalid: 'Ihre Antwort konnte nicht verarbeitet werden. Bitte versuchen Sie es erneut.',
-};
 const FINANCE_ROLES = new Set(['admin', 'manager']);
 
 function json(data: unknown, status = 200, extra: Record<string, string> = {}): Response {
@@ -268,6 +262,13 @@ export function makeRoutes(depsFor: (ctx: PluginRouteContext) => Deps) {
     r('GET', '/expenses/:id', async ({ fin, params }) => json(await fin.getExpense(params.id))),
     r('PUT', '/expenses/:id', async ({ fin, params, request, actor }) => json(await fin.saveExpense(params.id, await body(request), actor))),
     r('DELETE', '/expenses/:id', async ({ fin, params, actor }) => { await fin.deleteExpense(params.id, actor); return json({ deleted: true }); }),
+    // Under /upload/ so the body-size rule for receipts applies (src/lib/body-limits.ts).
+    r('POST', '/upload/expense-receipt', async ({ fin, request, url, actor }) => {
+      const id = url.searchParams.get('expense_id');
+      if (!id) return fail('expense_id is required.');
+      const bytes = new Uint8Array(await request.arrayBuffer());
+      return json(await fin.attachReceipt(id, bytes, url.searchParams.get('filename') ?? 'beleg', actor));
+    }, { description: 'Attach the receipt to an expense that has none yet (write-once).' }),
     r('POST', '/upload/receipt', async ({ fin, request, url, actor }) => {
       const bytes = new Uint8Array(await request.arrayBuffer());
       const name = url.searchParams.get('filename') ?? 'beleg';
@@ -455,6 +456,9 @@ export function makeRoutes(depsFor: (ctx: PluginRouteContext) => Deps) {
         const { bytes, filename } = await fin.documentPdf(ctx.params.id);
         return file(bytes, 'application/pdf', filename, true);
       } catch (e) {
+        // The customer is not told about the operator's archive (a missing
+        // or altered file is for staff, who see it in the integrity check).
+        if (e instanceof FinanceError && e.status === 409) return fail('This document is temporarily unavailable. Please contact the sender.', 503, 'UNAVAILABLE');
         if (e instanceof FinanceError) return fail(e.message, e.status);
         throw e;
       }
@@ -481,13 +485,14 @@ export function makeRoutes(depsFor: (ctx: PluginRouteContext) => Deps) {
     description: 'Customer portal page for a finalized document (view, download, pay, accept a quote).',
     handler: async (ctx) => {
       const d = await portalAuth(ctx);
-      if (!d) return portalPage('<!doctype html><meta charset="utf-8"><title>Nicht gefunden</title><p>Dieser Link ist ungültig.</p>', 404);
+      if (!d) return portalPage(PORTAL_NOT_FOUND, 404);
       const fin = new Finance(ctx.store, depsFor(ctx));
       const base = `${P}/public/${encodeURIComponent(d.id)}/${encodeURIComponent(ctx.params.token)}`;
-      const notice = ({ accepted: 'Vielen Dank — Ihre Annahme ist bei uns eingegangen.', rejected: 'Ihre Absage ist bei uns eingegangen. Vielen Dank für die Rückmeldung.' } as Record<string, string>)[ctx.url.searchParams.get('done') ?? '']
-        // Only fixed texts: a message taken from the URL would let anyone put
-        // their own words (another IBAN…) on this page.
-        ?? PORTAL_ERRORS[ctx.url.searchParams.get('error') ?? ''];
+      // Only a KEY travels in the URL; the page prints its own fixed text for
+      // it, in the document's language. A message taken from the URL would
+      // let anyone put their own words (another IBAN…) on this page.
+      const done = ctx.url.searchParams.get('done');
+      const notice = done === 'accepted' || done === 'rejected' ? done : ctx.url.searchParams.get('error') ?? undefined;
       return portalPage(renderPortal(d, d.seller ?? await fin.company(), {
         pdf: base, xml: d.einvoice_format === 'xrechnung' && d.type !== 'quote' ? `${base}/xml` : undefined,
         respond: d.type === 'quote' ? `${base}/respond` : undefined,
@@ -596,6 +601,14 @@ function period(url: URL, today: string): { from: string; to: string } {
   return { from, to };
 }
 
+/** The calendar year a fiscal year STARTS in, for a date: with a July start, 2026-03-01 is in fiscal year 2025. */
+export function fiscalYearOf(iso: string, startMonth: number): number {
+  const y = Number(iso.slice(0, 4));
+  const m = Number(iso.slice(5, 7));
+  const start = Math.min(12, Math.max(1, Math.round(startMonth) || 1));
+  return m >= start ? y : y - 1;
+}
+
 function cents(c: number): string {
   return (c / 100).toFixed(2).replace('.', ',');
 }
@@ -618,8 +631,15 @@ function row(cells: (string | undefined)[]): string {
 
 async function datevExport(fin: Finance, url: URL) {
   const { from, to } = period(url, fin.today());
-  if (from.slice(0, 4) !== to.slice(0, 4)) throw new FinanceError('A DATEV export must stay inside one calendar year.');
   const company = await fin.company();
+  // One Buchungsstapel belongs to ONE fiscal year (DATEV refuses one that
+  // spans two). With a fiscal year starting in, say, July, March–September
+  // is two fiscal years although it is one calendar year.
+  if (fiscalYearOf(from, company.fiscal_year_start_month) !== fiscalYearOf(to, company.fiscal_year_start_month)) {
+    throw new FinanceError(company.fiscal_year_start_month > 1
+      ? `A DATEV export must stay inside one fiscal year (yours starts in month ${company.fiscal_year_start_month}).`
+      : 'A DATEV export must stay inside one calendar year.');
+  }
   const settings = await fin.settings();
   if (!company.datev_consultant_number || !company.datev_client_number) {
     throw new FinanceError('Set the DATEV Beraternummer and Mandantennummer in Settings → Company (ask your Steuerberater).');
@@ -627,13 +647,14 @@ async function datevExport(fin: Finance, url: URL) {
   const contacts = new Map<string, Contact>((await fin.listContacts()).map((c) => [c.id, c]));
   const bankAccounts = new Map<string, number>();
   for (const a of await fin.listBankAccounts()) if (a.ledger_account) bankAccounts.set(a.id, a.ledger_account);
-  const tx = await fin.listBankTx(from.slice(0, 4));
+  const tx: BankTransaction[] = [];
+  for (let y = Number(from.slice(0, 4)); y <= Number(to.slice(0, 4)); y++) tx.push(...await fin.listBankTx(String(y)));
   const { bookings, warnings } = datevBookings({ from, to }, { chart: company.chart, settings, contacts, bankAccounts },
     await fin.listDocuments(), await fin.listPayments(), await fin.listExpenses(), tx);
-  const fyStart = `${from.slice(0, 4)}-${String(company.fiscal_year_start_month).padStart(2, '0')}-01`;
+  const fyStart = `${fiscalYearOf(from, company.fiscal_year_start_month)}-${String(company.fiscal_year_start_month).padStart(2, '0')}-01`;
   const csv = buildBuchungsstapel({
     consultant: company.datev_consultant_number, client: company.datev_client_number,
-    fiscalYearStart: fyStart <= from ? fyStart : `${Number(from.slice(0, 4)) - 1}${fyStart.slice(4)}`,
+    fiscalYearStart: fyStart,
     accountLength: 4, from, to, label: `Finance ${from} bis ${to}`.slice(0, 30), chart: company.chart,
   }, bookings);
   await fin.log('export', 'export.datev', 'export', `${from}_${to}`, `${bookings.length} bookings`);

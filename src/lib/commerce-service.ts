@@ -479,6 +479,20 @@ export async function saveProduct(
   // duplicate observation.
   filtered.price_history = recordPrice(existing?.price_history, filtered.price_cents)
 
+  // Download sizes: MEASURED for a private file and own media (the measurement
+  // wins over anything sent); an https file keeps a size it was given, or the
+  // size it already had under the same name and url — the admin editor's
+  // "name | url" lines carry no size and must not wipe one set over the API.
+  if (Array.isArray(filtered.downloads)) {
+    const { withDownloadSizes } = await import('./commerce/download-files')
+    const before = new Map((existing?.downloads ?? []).map(d => [`${d.name}\u0000${d.url}`, d.size_bytes]))
+    filtered.downloads = (await withDownloadSizes(filtered.downloads)).map(d => {
+      if (typeof d.size_bytes === 'number') return d
+      const kept = before.get(`${d.name}\u0000${d.url}`)
+      return typeof kept === 'number' ? { ...d, size_bytes: kept } : d
+    })
+  }
+
   // SKUs identify a product to a warehouse, an accountant and a feed. Two rows
   // sharing one is a data-integrity bug that surfaces far from here.
   if (typeof filtered.sku === 'string' && filtered.sku.trim()) {
@@ -2279,7 +2293,8 @@ async function confirmToCustomer(order: Order): Promise<void> {
     // settings source the built-in bank-transfer method had NO way to carry an
     // IBAN on a core install, so the email promised details that could never
     // appear in it.
-    instructionsFor: (methodId) => manualInstructions(methodId, settings, defaultLocale()),
+    // In the EMAIL's language when the method carries per-language text.
+    instructionsFor: (methodId, locale) => manualInstructions(methodId, settings, locale ?? defaultLocale()),
     // The SETTING first, then the environment. site_url is what an operator
     // edits in the admin, and reading only the env meant a shop configured
     // through the UI sent emails with no link back to it.

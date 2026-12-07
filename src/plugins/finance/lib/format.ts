@@ -137,13 +137,16 @@ export function daysBetween(a: string, b: string): number {
 export { escapeHtml };
 
 /**
- * The shared XML escaper, after removing the control characters XML 1.0
- * forbids outright — a stray \u0007 pasted into a line description would
+ * The shared XML escaper, after removing the characters XML 1.0 forbids
+ * outright (C0 controls, U+FFFE/U+FFFF, lone surrogates) — a stray \u0007 pasted into a line description would
  * otherwise make the whole e-invoice unparseable.
  */
 export function escapeXml(v: unknown): string {
   // eslint-disable-next-line no-control-regex
-  return sharedEscapeXml(String(v ?? '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, ''));
+  return sharedEscapeXml(String(v ?? '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '')
+    // A lone surrogate is not a character at all, and not allowed in XML.
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, ''));
 }
 
 /** Cents as a plain decimal string for XML: 119000 → "1190.00". */

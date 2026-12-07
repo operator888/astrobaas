@@ -21,21 +21,21 @@ where it matters.
 | Recurring invoices | ✅ (XL) | ✅ + catch-up, billing periods, scheduler, auto-send |
 | Skonto (early-payment discount) | ✅ | ✅ printed, structured `#SKONTO#` in XRechnung, booked automatically when the bank receives the Skonto amount |
 | Line discount / text lines | ✅ | ✅ |
-| English documents | ✅ (XL) | ✅ (DE / EN) |
+| English documents | ✅ (XL) | ✅ DE / EN per company: PDF, texts, email, dunning letters and the customer portal (the admin screens are German) |
 | Layout designer, several print layouts | ✅ | ◐ one DIN 5008 layout with logo and accent colour |
 | Rich text in documents | ✅ (2026) | ❌ |
 | Foreign currencies | ❌ | ❌ (EUR only, same as Lexware) |
 | GiroCode (EPC QR) on invoices | ✅ | ✅ on the PDF and in the portal |
 | PayPal.Me link | ✅ | ✅ on the PDF and in the portal |
 | Card / Stripe checkout on the invoice | via partners | ◐ Stripe payments arrive through the shop / sales API |
-| Customer portal | ✅ (link + postcode) | ✅ link with a 192-bit token; script-free page with its own CSP |
+| Customer portal | ✅ (link + postcode) | ✅ link with a 192-bit token; script-free page with its own CSP, in the document's language |
 | Dunning | ✅ manual | ✅ manual, three levels, fees, § 288 BGB interest, history, never sent automatically |
 
 ## E-invoicing
 
 | Feature | Lexware Office | ECWS Billing |
 | --- | --- | --- |
-| Send ZUGFeRD | ✅ | ✅ EN 16931 as PDF/A-3b |
+| Send ZUGFeRD | ✅ | ✅ EN 16931 XML (validated, see README) in a PDF/A-3b container — PDF/A conformance still to be confirmed with veraPDF |
 | Send XRechnung | ✅ (M or XL, sources disagree) | ✅ XRechnung 3.0 CII, Leitweg-ID per contact, check-digit warning |
 | Receive and read e-invoices | ✅ (S) | ✅ XRechnung / ZUGFeRD / UBL → complete expense |
 | Peppol network sending | not mentioned | ❌ |
@@ -59,7 +59,7 @@ where it matters.
 | --- | --- | --- |
 | Live bank connection (PSD2) | ✅ | ❌ — needs a licensed provider; camt.053 / MT940 / CSV import instead |
 | Automatic matching | ✅ (~80 % recognised) | ✅ invoice number, amount, IBAN, name; Skonto payments recognised |
-| Create an expense from a bank line | ✅ | ✅ |
+| Create an expense from a bank line | ✅ | ✅ — the receipt can be attached afterwards |
 | Pay suppliers by transfer from the app | ✅ | ❌ |
 | Business account | ✅ (Solaris) | ❌ |
 
@@ -83,11 +83,11 @@ where it matters.
 | --- | --- | --- |
 | Public API | ✅ (XL) | ✅ every screen is an API, with scoped keys |
 | Webhooks | ✅ (XL) | ✅ signed, 10 events |
-| Shop connectors | Shopify, Shopware, WooCommerce via partners | ➕ the AstroBaaS shop invoices itself; any site posts to `/sales` |
+| Shop connectors | Shopify, Shopware, WooCommerce via partners | ➕ the AstroBaaS shop invoices itself — the module is core's invoice issuer, one invoice and one number per order, refunds become credit notes; any site posts to `/sales` |
 | AI agents | — | ➕ MCP tools (`finance_*`) for askTheodor / Claude |
 | Import from Lexware | — | ➕ contacts, articles, invoices with their original PDFs |
 | Users and roles | ✅ | ✅ AstroBaaS roles (admin, manager) |
-| Tamper-evident audit log | ◐ Festschreibung | ➕ hash-chained log with a verify button |
+| Tamper-evident audit log | ◐ Festschreibung | ➕ hash-chained log; the verify button checks the current year, the integrity check every year |
 | Hosting | Lexware's cloud (Germany) | your own server |
 | Price | €7.90–32.90 / month | nothing beyond hosting |
 

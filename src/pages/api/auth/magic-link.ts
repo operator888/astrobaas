@@ -6,6 +6,8 @@ import { SEED_PASSWORD } from '../../../lib/seed-data';
 import { sendEmail, emailChannelActive } from '../../../lib/email';
 import { sharedRateLimitStore } from '../../../lib/rate-limit';
 import { renderStoredTemplate } from '../../../lib/email-templates';
+import { emailStrings } from '../../../lib/commerce/email-strings';
+import { resolveEmailLocale, EMAIL_LOCALE_SETTING } from '../../../lib/email-locale';
 import { captchaCheck } from '../../../lib/captcha';
 
 /**
@@ -117,7 +119,8 @@ export const POST: APIRoute = async ({ request, locals }) => {
     const mail = await renderStoredTemplate('magic_link', {
       site_title: site ?? 'this site',
       sign_in_link: link,
-      expires_in: '15 minutes',
+      // In the email's language; the template renderer resolves it the same way.
+      expires_in: emailStrings(resolveEmailLocale({ [EMAIL_LOCALE_SETTING]: (await LocalDB.getSetting(EMAIL_LOCALE_SETTING).catch(() => null))?.value })).fifteenMinutes,
     }, (key) => LocalDB.getSetting(key));
     void sendEmail({
       to: user!.email,

@@ -146,6 +146,18 @@ export interface User {
   role: Role;
   password_hash?: string;
   password_salt?: string;
+  /**
+   * When the current password was set (password policy). Absent on accounts
+   * whose password predates the policy.
+   */
+  password_changed_at?: string;
+  /**
+   * The account's PREVIOUS passwords, newest first, as hash + salt — never the
+   * password. Kept only as long as the reuse rule needs (see
+   * `nextPasswordHistory` in lib/password-policy.ts). Server-only; stripped by
+   * `toPublicUser`.
+   */
+  password_history?: { hash: string; salt: string; set_at: string }[];
   session_version?: number;
   /**
    * Session tokens this person signed out of before they expired (S3.11).
@@ -947,12 +959,24 @@ export interface ProductAttributeSwatch {
 export interface ProductDownload {
   name: string;
   url: string;
+  /**
+   * The file's size in bytes, when known. MEASURED by the server for a private
+   * file and for this site's own media (commerce-service's saveProduct, and
+   * migration 18 for files saved before the field existed); for an https file
+   * it is whatever staff supplied, since the core never fetches a remote file
+   * to measure it. Absent = unknown.
+   */
+  size_bytes?: number;
 }
 
 /** Why an entitlement stopped working. `staff` is a person's decision and sticks. */
 export type EntitlementRevokeReason = 'refunded' | 'cancelled' | 'staff' | 'erased';
 
-/** One counted download. The newest {@link ENTITLEMENT_LOG_MAX} are kept. */
+/**
+ * One counted download, as LEGACY orders stored it on the entitlement. Since
+ * migration 18 nothing writes it: every attempt is a {@link DownloadLogRow} in
+ * the download log collection, and the migration moved these into it.
+ */
 export interface DownloadLogEntry {
   /** ISO time the download was granted (counted). */
   at: string;
@@ -1000,12 +1024,76 @@ export interface DownloadEntitlement {
   granted_at: string;
   revoked_at?: string;
   revoked_reason?: EntitlementRevokeReason;
-  /** Newest last, bounded. `download_count` is the authoritative number. */
+  /**
+   * LEGACY: the newest 50 downloads, as orders stored them before the download
+   * log had its own collection. Not written any more; migration 18 moves it
+   * into the log and removes it. `download_count` is the authoritative number.
+   */
   log?: DownloadLogEntry[];
+  /** ISO time of the newest counted download. A summary; the log has the history. */
+  last_download_at?: string;
 }
 
-/** How many log entries one entitlement keeps. The count is kept separately. */
+/** How many log entries one entitlement kept (legacy; see DownloadEntitlement.log). */
 export const ENTITLEMENT_LOG_MAX = 50;
+
+/**
+ * What one download attempt came to (lib/commerce/download-log.ts).
+ *
+ *  - `success` — counted and served (streamed, or redirected to an https file);
+ *  - `expired` / `limit_reached` / `revoked` — the entitlement's own state;
+ *  - `not_found` — a correctly signed link whose order or entitlement no
+ *    longer exists (or was erased);
+ *  - `not_available` — the order exists but does not grant downloads right now
+ *    (unpaid, on hold);
+ *  - `file_missing` — the file the slot names is gone;
+ *  - `busy` — too many concurrent downloads of the same entitlement to decide.
+ *
+ * A forged or expired SIGNATURE is not logged: it names no order anyone can
+ * trust, and logging it would let anyone write rows.
+ */
+export const DOWNLOAD_OUTCOMES = [
+  'success', 'expired', 'limit_reached', 'revoked', 'not_found', 'not_available', 'file_missing', 'busy',
+] as const;
+export type DownloadOutcome = (typeof DOWNLOAD_OUTCOMES)[number];
+
+/**
+ * One download attempt, success or failure, in the download log — its OWN
+ * collection on every driver (lowdb `downloadLog`, SQL `download_log`), never
+ * a custom entity and never in the public change feed. Kept for
+ * `downloads_log_retention_days` (730 by default), then purged by the
+ * scheduler.
+ */
+export interface DownloadLogRow {
+  /** `dlg_` + 24 hex. */
+  id: string;
+  /** ISO time of the attempt. */
+  at: string;
+  order_id: string;
+  entitlement_id?: string;
+  /** Order line index the entitlement was granted for. */
+  line?: number;
+  product_id?: string;
+  /** The file's NAME as listed on the entitlement — never its location. */
+  file?: string;
+  file_index?: number;
+  outcome: DownloadOutcome;
+  /** The requester's address as the core rate limiter sees it. Personal data: removed by an erasure. */
+  ip?: string;
+  /** The requester's User-Agent, at most 512 characters. Personal data: removed by an erasure. */
+  ua?: string;
+  /**
+   * Bytes the response carried: the streamed file's size. Absent for a
+   * redirect (the bytes come from the other host) and for a refusal.
+   */
+  bytes?: number;
+  /** How a success was delivered. */
+  delivery?: 'stream' | 'redirect';
+  /** `migration` for a row moved from a legacy entitlement log. */
+  source?: 'migration';
+  /** Set when an erasure removed ip/ua from this row. */
+  erased_at?: string;
+}
 
 /**
  * Physical dimensions in MILLIMETRES, as integers.
@@ -1527,18 +1615,20 @@ export interface RefundRecord {
   actor: string;
 }
 
-/* ---------------- invoice and credit-memo RECORDS ----------------
+/* ---------------- invoices and credit memos ----------------
  *
- * A frozen, NON-FISCAL copy of what an order charged (and what a refund gave
- * back), for issuers and for the shop's own books. The rules live in
- * lib/commerce/invoice-records.ts.
+ * A frozen copy of what an order (or part of it) charged, and of what a
+ * refund gave back, for issuers and for the shop's own books. The rules live
+ * in lib/commerce/invoice-records*.ts.
  *
- * These are RECORDS, not invoices. The owner decision on `Address.tax_id`
- * (2026-09-04) stands: AstroBaaS is not a fiscal device. Only an issuer — a
- * plugin for a licensed provider, a Peppol access point, a ΦΗΜ bridge — issues
- * the legal document, and its number is the only document number a record
- * ever carries. `internal_reference` is the shop's own bookkeeping counter and
- * is labelled as such everywhere it is shown.
+ * AstroBaaS is not a fiscal device and never reports to a tax authority (owner
+ * decision on `Address.tax_id`, 2026-09-04). Each document has ONE number from
+ * ONE authority (owner instruction 2026-10-26, "fully implement invoicing"):
+ * an issuer's — a licensed provider, the finance module, a Peppol access point
+ * — when one claims it, else core's own gapless series
+ * (lib/commerce/invoice-numbering.ts), unless the shop switched core numbering
+ * off. `number_source` says which. `internal_reference` is the LEGACY counter
+ * that migration 17 folded into core numbering.
  */
 
 /** One line of a record. Money in minor units of the record's currency. */
@@ -1559,6 +1649,13 @@ export interface InvoiceRecordLine {
   total_cents: number;
   /** Credit memos only: the index of the invoice-record line this credits. */
   invoice_line?: number;
+  /**
+   * Goods lines of an invoice only: the index of the ORDER line
+   * (`Order.line_totals`, or `items` when no breakdown) this bills. Present on
+   * every record made since partial invoicing; a record without it bills the
+   * whole order. See `remainingToInvoice` in invoice-records-rules.
+   */
+  order_line?: number;
   /**
    * WHY this line carries the VAT it does, frozen from the priced order when
    * the record was finalised (a credit memo copies its invoice line's):
@@ -1644,6 +1741,14 @@ export interface InvoiceIssuerState {
   number?: string;
   /** Whatever else it returned — for myDATA the ΜΑΡΚ, UID and QR URL. */
   identifiers?: Record<string, string>;
+  /**
+   * The issuer's OWN PDF of the document, when it made one. Core then serves
+   * this instead of rendering its own: `url` is redirected to; `private_ref`
+   * is a path under the private uploads root, streamed by core.
+   */
+  pdf?: { url?: string; private_ref?: string };
+  /** The issuer's own id for the document. */
+  document_id?: string;
   issued_at?: string;
   /** The issuer's own sentence when it refused (an invalid ΑΦΜ, say). */
   error?: string;
@@ -1678,10 +1783,48 @@ interface InvoiceDocumentBase {
   issuer?: InvoiceIssuerState;
   issued_externally?: InvoiceIssuedExternally;
   /**
-   * The shop's OWN sequential reference, when it switched one on and no
-   * issuer is configured. NOT an invoice number, and never printed as one.
+   * LEGACY: the shop's own sequential reference from before core numbering
+   * (setting `invoice_internal_reference_format`, migrated by migration 17).
+   * Kept on the records that have it; never written any more.
    */
   internal_reference?: string;
+  /**
+   * The document number. Exactly one authority gives it (see `number_source`):
+   * core's gapless counter when no issuer claims the record, or the issuer.
+   */
+  number?: string;
+  /** `'core'`, or the id of the issuer whose number this is. */
+  number_source?: string;
+  /**
+   * The document's date (`YYYY-MM-DD`) in the shop's timezone, frozen when core
+   * numbered it — the same day its `{YYYY}` was taken from. Printed and listed
+   * instead of re-deriving the day from `finalised_at`, so changing
+   * `shop_timezone` later never moves an issued document to another day.
+   */
+  document_date?: string;
+  /**
+   * The PDF archived ONCE, when the document got its number: write-once under
+   * the private uploads root, with its checksum. Served instead of a fresh
+   * render, so the document never changes after issue.
+   */
+  archive?: InvoiceArchive;
+  /**
+   * Making the document (its PDF, its archive) failed. Shown to staff as
+   * `failed` with this reason; retried only when a person asks.
+   */
+  archive_error?: { at: string; reason: string };
+  /** Each time it was emailed to the buyer, newest last (at most 20 kept). */
+  sent?: { at: string; to: string; actor: string }[];
+}
+
+/** Where an issued document's PDF was archived. */
+export interface InvoiceArchive {
+  /** Path relative to the private uploads root, e.g. `invoices/2026/o1.inv-1.pdf`. */
+  ref: string;
+  /** Hex SHA-256 of the archived bytes; checked on every serve. */
+  sha256: string;
+  bytes: number;
+  at: string;
 }
 
 export type InvoiceRecordStatus = 'draft' | 'final' | 'cancelled';
@@ -1694,6 +1837,13 @@ export interface InvoiceRecord extends InvoiceDocumentBase {
   cancelled_at?: string;
   /** What created it: the shop's `invoice_record_on` setting, or a person. */
   trigger: 'paid' | 'shipped' | 'manual';
+  /** When it is due: finalisation day + `invoice_due_days`. ISO date (YYYY-MM-DD). */
+  due_at?: string;
+  /**
+   * When it was paid: set when the order's payment arrives (or it is
+   * completed), or by staff for a bank transfer. Display status `paid`.
+   */
+  paid_at?: string;
   seller: InvoiceParty;
   buyer: InvoiceParty;
   /**
@@ -2277,6 +2427,8 @@ export interface DatabaseSchema {
   consentReceipts?: ConsentReceipt[];
   /** Append-only, uncapped, never in the change feed. See ConsentLedgerRow. */
   consentLedger?: ConsentLedgerRow[];
+  /** Every download attempt; retention-purged, never in the change feed. See DownloadLogRow. */
+  downloadLog?: DownloadLogRow[];
   emailLog?: EmailLogEntry[];
   postRevisions?: PostRevision[];
   /** Commerce collections (optional so legacy DBs parse; backfilled on init). */

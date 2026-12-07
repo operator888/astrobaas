@@ -219,7 +219,7 @@ export const PLUGIN_ROUTE_NAMESPACE = '/api/plugin/';
  * only ever REFUSES a widening that used to be allowed, loudly, at boot.
  */
 export const CORE_API_NAMESPACES: readonly string[] = Object.freeze([
-  '2fa', 'assistant', 'audit', 'auth', 'backup', 'brands', 'captcha', 'categories', 'commerce',
+  '2fa', 'admin', 'assistant', 'audit', 'auth', 'backup', 'brands', 'captcha', 'categories', 'commerce',
   'consent', 'contact', 'content', 'content-types', 'coupons', 'customers', 'downloads',
   'email-templates', 'forms', 'health', 'i18n', 'import', 'invoice-records', 'keys', 'legal',
   'locales', 'media', 'messages', 'navigation', 'newsletter', 'not-found', 'operations', 'orders',

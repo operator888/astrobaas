@@ -14,6 +14,11 @@
   const root = document.getElementById('fin-app');
   if (!root) return;
   const csrf = (document.querySelector('meta[name="csrf-token"]') || {}).content || root.dataset.csrf || '';
+  // Company, settings, the Lexware import, the full export and the log check
+  // are admin-only on the server; a manager is not shown controls that can
+  // only answer "403".
+  const isAdmin = root.dataset.role === 'admin';
+  const adminNote = (what) => h('p', { class: 'text-xs text-gray-500' }, `${what} — nur Administratoren.`);
 
   /* ------------------------------------------------------------------ helpers */
 
@@ -151,6 +156,12 @@
     [/^An expense needs a supplier\.?$/, 'Eine Ausgabe braucht einen Lieferanten.'],
     [/^An expense needs at least one amount line\.?$/, 'Eine Ausgabe braucht mindestens einen Betrag.'],
     [/^Booked expenses are kept \(GoBD\).*$/, 'Gebuchte Ausgaben bleiben erhalten (GoBD); nur Entwürfe können gelöscht werden.'],
+    [/^This expense already has its receipt.*$/, 'Diese Ausgabe hat bereits ihren Beleg; er bleibt unverändert (GoBD).'],
+    [/^A reverse-charge expense needs the German VAT rate.*$/, 'Reverse Charge: Bitte je Zeile den deutschen Steuersatz (19 % oder 7 %) angeben, den du schuldest — auch wenn der Lieferant keine USt ausweist.'],
+    [/^The archived (PDF|XML) of (\S+) is missing or was altered on disk.*$/, (m) => `Das archivierte ${m[1]} von ${m[2]} fehlt oder wurde verändert. Bitte das Belegarchiv aus der Sicherung wiederherstellen (Einstellungen → Datensicherheit → Integrität prüfen).`],
+    [/^A DATEV export must stay inside one fiscal year \(yours starts in month (\d+)\)\.$/, (m) => `Ein DATEV-Export muss in einem Wirtschaftsjahr bleiben (deines beginnt im Monat ${m[1]}).`],
+    [/^A DATEV export must stay inside one calendar year\.?$/, 'Ein DATEV-Export muss in einem Kalenderjahr bleiben.'],
+    [/^Set the DATEV Beraternummer and Mandantennummer.*$/, 'Bitte zuerst Beraternummer und Mandantennummer unter Einstellungen → Firma eintragen (beim Steuerberater erfragen).'],
   ];
   const deMsg = (m) => {
     const text = String(m || '');
@@ -255,8 +266,40 @@
     return close;
   }
 
-  function download(path) {
-    window.open(API + path, '_blank', 'noopener');
+  /**
+   * Fetch a file, then hand it over. An API error (a DATEV export without the
+   * consultant numbers, a range across two fiscal years) is shown as a
+   * message instead of opening as raw JSON in a new tab, and export warnings
+   * (sent as a count header) are said out loud. A preview opens in a tab that
+   * is opened BEFORE the fetch, so no popup blocker swallows it.
+   */
+  async function download(path) {
+    const inline = /[?&]inline=1(&|$)/.test(path) || /^\/files\//.test(path);
+    const win = inline ? window.open('about:blank', '_blank') : null;
+    try {
+      const res = await fetch(API + path, { credentials: 'same-origin' });
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}`;
+        try { const j = await res.json(); msg = (j && j.error && j.error.message) || msg; } catch { /* not JSON */ }
+        throw new Error(msg);
+      }
+      const warnings = Number(res.headers.get('X-Finance-Warnings') || 0);
+      const cd = res.headers.get('Content-Disposition') || '';
+      const name = (cd.match(/filename="([^"]+)"/) || [])[1] || 'download';
+      const url = URL.createObjectURL(await res.blob());
+      setTimeout(() => URL.revokeObjectURL(url), 120000);
+      if (win) { win.opener = null; win.location.href = url; }
+      else {
+        const a = h('a', { href: url, download: name, class: 'hidden' });
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+      if (warnings) toast(`${warnings} Hinweis(e) zum Export — bitte mit dem Steuerberater-Paket (Hinweise.txt) prüfen.`);
+    } catch (e) {
+      if (win) win.close();
+      toast(deMsg(e.message || String(e)), 'err');
+    }
   }
 
   function pickFile(accept, cb) {
@@ -514,7 +557,7 @@
       if (send && META.email && !META.email.active) throw new Error('E-Mail-Versand ist nicht eingerichtet — bitte „Nur PDF“ wählen oder den Versand unter Einstellungen einrichten.');
       const r = await api('POST', `/documents/${doc.id}/dunning`, { send });
       download(`/files/${r.pdf_id}`);
-      toast(`${levelName(r.document.dunning_level)} für ${doc.number} erstellt${send ? ' und gesendet' : ''}`);
+      toast(`${levelName(r.document.dunning_level)} für ${doc.number} erstellt${r.sent_to ? ` und an ${r.sent_to} gesendet` : send ? ' — NICHT gesendet (keine E-Mail-Adresse beim Kunden)' : ''}`, send && !r.sent_to ? 'err' : 'ok');
       route();
     });
     return h('div', { class: 'space-y-4' },
@@ -765,6 +808,7 @@
       if (doc.due_date && doc.due_date < today()) actions.push(btn('Mahnen', () => run(async () => {
         const r = await api('POST', `/documents/${doc.id}/dunning`, { send: !!doc.recipient.email && !!(META && META.email && META.email.active) && confirmBox('Mahnung direkt per E-Mail senden? (Abbrechen = nur PDF erzeugen)') });
         download(`/files/${r.pdf_id}`);
+        toast(r.sent_to ? `Mahnung an ${r.sent_to} gesendet` : 'Mahnung als PDF erstellt (nicht gesendet)');
         route();
       })));
     }
@@ -1107,6 +1151,10 @@
       title(id === 'new' ? 'Neue Ausgabe' : `Ausgabe ${e.supplier_name}`,
         e.file_id ? btn('Beleg ansehen', () => download(`/files/${e.file_id}`)) : null,
         e.xml_file_id ? btn('E-Rechnung XML', () => download(`/files/${e.xml_file_id}`)) : null,
+        id !== 'new' && !e.file_id && !e.xml_file_id ? btn('Beleg nachreichen', () => pickFile('application/pdf,image/png,image/jpeg,image/webp,.xml', (file) => run(async () => {
+          await api('POST', `/upload/expense-receipt?expense_id=${encodeURIComponent(id)}&filename=${encodeURIComponent(file.name)}`, file, { contentType: 'application/octet-stream' });
+          route();
+        }, 'Beleg angehängt'))) : null,
         id !== 'new' && e.status === 'draft' ? btn('Buchen (offen)', () => run(async () => {
           f.status.value = 'open';
           await save();
@@ -1133,6 +1181,11 @@
       const name = input({ value: 'Geschäftskonto' }); const iban = input({}); const ledger = input({ type: 'number', placeholder: '1200 (SKR03) / 1800 (SKR04)' });
       modal('Bankkonto anlegen', h('div', { class: 'grid grid-cols-2 gap-3' }, field('Name', name), field('IBAN', iban), field('DATEV-Konto', ledger)),
         (close) => [btn('Abbrechen', close), btn('Anlegen', () => run(async () => { await api('POST', '/bank/accounts', { name: name.value, iban: iban.value, ledger_account: ledger.value ? Number(ledger.value) : undefined }); close(); route(); }), 'primary')]);
+    };
+    const editAccount = (a) => {
+      const name = input({ value: a.name || '' }); const iban = input({ value: a.iban || '' }); const ledger = input({ type: 'number', value: a.ledger_account || '', placeholder: '1200 (SKR03) / 1800 (SKR04)' });
+      modal('Bankkonto bearbeiten', h('div', { class: 'grid grid-cols-2 gap-3' }, field('Name', name), field('IBAN', iban), field('DATEV-Konto', ledger)),
+        (close) => [btn('Abbrechen', close), btn('Speichern', () => run(async () => { await api('PUT', `/bank/accounts/${a.id}`, { name: name.value, iban: iban.value, ledger_account: ledger.value ? Number(ledger.value) : undefined }); close(); route(); }, 'Bankkonto gespeichert'), 'primary')]);
     };
     const importFor = (a) => pickFile('.xml,.sta,.mt940,.txt,.csv', (file) => run(async () => {
       const r = await api('POST', `/upload/statement?account_id=${a.id}`, file, { contentType: 'application/octet-stream' });
@@ -1177,7 +1230,7 @@
       title('Bank', btn('+ Konto', addAccount)),
       h('div', { class: 'grid gap-3 lg:grid-cols-3' }, accounts.map((a) => card(
         h('div', { class: 'font-medium' }, a.name), h('div', { class: 'text-xs text-gray-500' }, a.iban || 'ohne IBAN'),
-        h('div', { class: 'mt-3' }, btn('Kontoauszug importieren (CAMT/MT940/CSV)', () => importFor(a), 'primary'))))),
+        h('div', { class: 'mt-3 flex flex-wrap gap-2' }, btn('Kontoauszug importieren (CAMT/MT940/CSV)', () => importFor(a), 'primary'), btn('Bearbeiten', () => editAccount(a)))))),
       !accounts.length ? h('p', { class: 'text-sm text-gray-500' }, 'Lege zuerst ein Bankkonto an. Danach Kontoauszüge als camt.053 (XML), MT940 oder CSV aus dem Online-Banking importieren — Zahlungen werden automatisch Rechnungen zugeordnet.') : null,
       h('div', { class: 'flex flex-wrap items-center justify-between gap-2' },
         h('div', { class: 'flex gap-1 text-xs' }, [['unmatched', 'Offen'], ['matched', 'Zugeordnet'], ['ignored', 'Ignoriert'], ['', 'Alle']].map(([k, l]) => h('a', {
@@ -1413,6 +1466,8 @@
       fees: dun.fees_cents.map((v) => input({ type: 'number', min: 0, step: '0.01', value: (v / 100).toFixed(2) })),
       interest: h('input', { type: 'checkbox', checked: dun.charge_interest }),
       base: input({ type: 'number', step: '0.01', value: dun.base_rate_percent }),
+      titles: dun.titles.map((v) => input({ value: v, maxlength: 100 })),
+      texts: dun.texts.map((v) => textarea({ value: v, rows: 4 })),
     };
     const autoRec = h('input', { type: 'checkbox', checked: s.auto_run_recurring !== false });
     const texts = {};
@@ -1430,6 +1485,7 @@
           level_days: dunCtl.days.map((x) => Number(x.value) || 0),
           fees_cents: dunCtl.fees.map((x) => Math.round((Number(String(x.value).replace(',', '.')) || 0) * 100)),
           charge_interest: dunCtl.interest.checked, base_rate_percent: Number(String(dunCtl.base.value).replace(',', '.')) || 0,
+          titles: dunCtl.titles.map((x) => x.value), texts: dunCtl.texts.map((x) => x.value),
         },
         auto_run_recurring: autoRec.checked,
         auto_invoice_shop_orders: autoShop.checked, datev_use_personal_accounts: personal.checked, account_overrides: ov,
@@ -1440,7 +1496,8 @@
     const lxSince = input({ type: 'date' });
     const lxStatus = h('div', { class: 'text-xs text-gray-600' });
     const pollJob = async (id) => {
-      const j = await api('GET', `/jobs/${id}`);
+      let j;
+      try { j = await api('GET', `/jobs/${id}`); } catch (e) { lxStatus.textContent = `Status nicht abrufbar: ${deMsg(e.message || String(e))}`; return; }
       lxStatus.textContent = `${j.status}: ${Object.entries(j.progress).map(([k, v]) => `${k} ${v}`).join(' · ')}${j.error ? ` — ${j.error}` : ''}${j.messages.length ? ` — ${j.messages.length} Hinweise` : ''}`;
       if (j.status === 'running') setTimeout(() => pollJob(id), 2500);
     };
@@ -1462,24 +1519,26 @@
             rd.onload = () => { logo = rd.result; logoInfo.textContent = `${file.name} (wird beim Speichern übernommen)`; };
             rd.readAsDataURL(file);
           })), logoInfo)),
-        h('div', { class: 'mt-3' }, btn('Firmendaten speichern', saveCompany, 'primary'))),
+        h('div', { class: 'mt-3' }, isAdmin ? btn('Firmendaten speichern', saveCompany, 'primary') : adminNote('Firmendaten ändern'))),
       card(h('h3', { class: 'mb-3 text-sm font-semibold' }, 'Nummernkreise & Texte'),
         h('div', { class: 'grid gap-3 lg:grid-cols-3' }, Object.entries(series).map(([t, x]) => h('div', { class: 'space-y-2' }, field(`${TYPE[t]} — Muster`, x.pattern, '{YYYY} {YY} {MM} {SEQ:4}'), field('Zähler zurücksetzen', x.reset)))),
         h('div', { class: 'mt-3 grid gap-3 lg:grid-cols-2' }, Object.entries(texts).map(([k, x]) => field(TEXT_LABELS[k] || k, x, k.startsWith('email') ? 'Platzhalter: {type} {number} {company} {amount} {link} {due}' : undefined))),
         h('div', { class: 'mt-3 grid gap-3 lg:grid-cols-2' },
-          h('label', { class: 'flex items-center gap-2 text-sm' }, autoShop, 'Shop-Bestellungen bei „abgeschlossen“ automatisch abrechnen'),
-          h('label', { class: 'flex items-center gap-2 text-sm' }, autoRec, 'Wiederkehrende Rechnungen automatisch erzeugen (Entwurf, wird nie automatisch versendet)'),
+          h('label', { class: 'flex items-center gap-2 text-sm' }, autoShop, 'Shop-Bestellungen automatisch abrechnen — die Rechnung zum Beleg der Bestellung (eine Bestellung, eine Rechnungsnummer; Erstattungen werden Gutschriften)'),
+          h('label', { class: 'flex items-center gap-2 text-sm' }, autoRec, 'Wiederkehrende Rechnungen automatisch erzeugen (je Vorlage: Entwurf — oder abgeschlossen und per E-Mail versendet, wenn die Vorlage es so vorsieht)'),
           h('label', { class: 'flex items-center gap-2 text-sm' }, personal, 'DATEV: Personenkonten (Debitoren/Kreditoren) verwenden'),
           field('Konten-Überschreibungen (für den Steuerberater)', overrides, 'Ein Eintrag je Zeile, z. B. exp:software=4964')),
-        h('div', { class: 'mt-3' }, btn('Einstellungen speichern', saveSettings, 'primary'))),
+        h('div', { class: 'mt-3' }, isAdmin ? btn('Einstellungen speichern', saveSettings, 'primary') : adminNote('Einstellungen ändern'))),
       card(h('h3', { class: 'mb-2 text-sm font-semibold' }, 'Mahnwesen'),
         h('div', { class: 'grid gap-3 lg:grid-cols-3' }, [0, 1, 2].map((i) => h('div', { class: 'space-y-2' },
-          field(`${dun.titles[i]} — nach Tagen Verzug`, dunCtl.days[i]), field(`${dun.titles[i]} — Gebühr (€)`, dunCtl.fees[i])))),
+          field(`Stufe ${i + 1} — Titel`, dunCtl.titles[i]),
+          field(`${dun.titles[i]} — nach Tagen Verzug`, dunCtl.days[i]), field(`${dun.titles[i]} — Gebühr (€)`, dunCtl.fees[i]),
+          field(`${dun.titles[i]} — Text`, dunCtl.texts[i], 'Platzhalter: {pay_by}')))),
         h('div', { class: 'mt-3 grid gap-3 lg:grid-cols-2' },
           h('label', { class: 'flex items-center gap-2 text-sm' }, dunCtl.interest, 'Verzugszinsen (§ 288 BGB) ab Stufe 2 berechnen'),
           field('Basiszinssatz % (§ 247 BGB, ändert sich zum 1.1. und 1.7.)', dunCtl.base)),
         h('p', { class: 'mt-2 text-xs text-gray-500' }, 'Gespeichert wird mit „Einstellungen speichern“ oben.')),
-      card(h('h3', { class: 'mb-2 text-sm font-semibold' }, 'Import aus Lexware Office'),
+      !isAdmin ? null : card(h('h3', { class: 'mb-2 text-sm font-semibold' }, 'Import aus Lexware Office'),
         h('p', { class: 'mb-3 text-xs text-gray-500' }, 'Übernimmt Kontakte, Artikel sowie Rechnungen und Gutschriften (mit dem Original-PDF aus Lexware). Der Schlüssel wird nur für diesen Import verwendet und nicht gespeichert. Mehrfaches Ausführen ist sicher.'),
         h('div', { class: 'flex flex-wrap items-end gap-2' }, h('div', { class: 'w-80' }, field('API-Schlüssel', lxKey)), field('Belege ab (optional)', lxSince),
           btn('Import starten', () => run(async () => {
@@ -1507,11 +1566,11 @@
                   : `✗ ${r.problems.filter((p) => p.severity === 'error').length} Problem(e) gefunden — Details unten.`),
               r.problems.length ? h('ul', { class: 'mt-2 space-y-1 text-xs' }, r.problems.map((p) => h('li', { class: p.severity === 'error' ? 'text-red-700' : 'text-amber-700' }, `${p.severity === 'error' ? '✗' : '!'} ${p.message}`))) : null);
           }), 'primary'),
-          btn('Komplettexport herunterladen (ZIP)', () => download('/export/full'))),
+          isAdmin ? btn('Komplettexport herunterladen (ZIP)', () => download('/export/full')) : adminNote('Komplettexport')),
         integrityOut),
       card(h('h3', { class: 'mb-2 text-sm font-semibold' }, 'GoBD-Protokoll'),
         h('p', { class: 'mb-2 text-xs text-gray-500' }, 'Jede Änderung wird in einer Hash-Kette protokolliert. Die Prüfung erkennt nachträglich veränderte oder gelöschte Einträge.'),
-        h('div', { class: 'flex items-center gap-3' }, btn(`Protokoll ${today().slice(0, 4)} prüfen`, () => run(async () => {
+        !isAdmin ? adminNote('Protokoll prüfen') : h('div', { class: 'flex items-center gap-3' }, btn(`Protokoll ${today().slice(0, 4)} prüfen`, () => run(async () => {
           const r = await api('GET', `/log/verify?year=${today().slice(0, 4)}`);
           verifyOut.textContent = r.ok ? `✓ ${r.entries} Einträge, Kette intakt` : `✗ Kette unterbrochen bei ${r.broken_at}`;
           verifyOut.className = `text-xs ${r.ok ? 'text-green-700' : 'text-red-700'}`;

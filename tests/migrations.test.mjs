@@ -102,9 +102,12 @@ function makeStore(initial = {}) {
     async getSetting(key) {
       return key in this.settings ? { key, value: this.settings[key] } : undefined;
     },
+    // Counted apart from `writes` (pinned to user/theme edits by the older
+    // checks): v17 writes `invoice_numbering` on every pre-invoicing store.
+    settingWrites: 0,
     async updateSetting(key, value) {
       this.settings[key] = value;
-      this.writes++;
+      this.settingWrites++;
       return { key, value };
     },
     async getSchemaVersion() {
@@ -315,10 +318,29 @@ function makeStore(initial = {}) {
   const s = makeStore({ version: 0, users: [{ id: 'a' }] });
   await runMigrations(s);
   const writesAfterFirst = s.writes;
+  const settingWritesAfterFirst = s.settingWrites;
   const res2 = await runMigrations(s);
   check('idempotent: second run applies nothing', res2.applied.length === 0);
-  check('idempotent: second run performs no writes', s.writes === writesAfterFirst);
+  check('idempotent: second run performs no writes', s.writes === writesAfterFirst && s.settingWrites === settingWritesAfterFirst);
+  // Every migration's up() run again on the migrated store writes no setting either.
+  const settled = s.settingWrites;
+  for (const m of MIGRATIONS) await m.up(s);
+  check(`idempotent: every up() run again writes no setting (${s.settingWrites - settled})`, s.settingWrites === settled);
   check('idempotent: version stays at LATEST', s._version === LATEST_SCHEMA_VERSION);
+}
+
+// ---- v17: a store from before core invoicing is upgraded with numbering OFF ----
+{
+  const v17 = MIGRATIONS.find((m) => m.version === 17);
+  const s = makeStore({ version: 16 });
+  await runMigrations(s);
+  check('v17: a pre-invoicing shop without the internal reference gets numbering off', s.settings.invoice_numbering === 'off');
+  const n = s.settingWrites;
+  await v17.up(s);
+  check('v17: idempotent — a second run writes no setting', s.settingWrites === n);
+  const chosen = makeStore({ version: 16, settings: { invoice_numbering: 'core' } });
+  await runMigrations(chosen);
+  check('v17: an explicit choice is never overwritten', chosen.settings.invoice_numbering === 'core');
 }
 
 // ---- partial: a store already at an intermediate version only runs newer ----

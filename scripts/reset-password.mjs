@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import { requireJsonDb } from './lib/db-target.mjs';
 import { createPrompter } from './lib/prompt.mjs';
+import { loadCliPasswordPolicy } from './lib/password-policy.mjs';
 
 // Honours DB_PATH, and REFUSES when the install is on libSQL or a
 // relational database — where there is no db.json and writing one would
@@ -41,6 +42,14 @@ async function hashPassword(password) {
   return { hash, salt };
 }
 
+/** The server's constant-time verify, over the derivation above. */
+async function verifyPassword(password, hash, salt) {
+  if (!password || !hash || !salt) return false;
+  const a = await pbkdf2(password, salt, 120_000, 32, 'sha256');
+  const b = Buffer.from(hash, 'hex');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 async function main() {
   let raw;
   try {
@@ -62,9 +71,26 @@ async function main() {
 
   console.log(`Resetting password for ${users[idx].email} (role: ${users[idx].role}).`);
   console.log('(Password will be visible while typing.)\n');
-  const pwd = (await prompt.require('New password (>=8 chars): ', 'the new password')).trim();
-  if (pwd.length < 8) {
-    console.error('Password must be at least 8 characters.');
+  // The SAME password policy the web paths enforce (Users → Password policy),
+  // reuse included: the shell is a way in, not a way around.
+  let pol;
+  try {
+    pol = await loadCliPasswordPolicy(db);
+  } catch (err) {
+    console.error(`Cannot apply the password policy: ${err.message}`);
+    prompt.close();
+    process.exit(1);
+  }
+  const pwd = (await prompt.require(`New password (at least ${pol.policy.min_length} characters): `, 'the new password')).trim();
+  const problems = pol.check(pwd, { email: users[idx].email });
+  if (problems.length === 0) {
+    const recent = pol.M.hashesToCompare(users[idx], pol.policy);
+    if (await pol.M.isRecentlyUsed(pwd, recent, verifyPassword)) {
+      problems.push({ code: 'reused', message: pol.M.problemMessage('reused', pol.policy) });
+    }
+  }
+  if (problems.length > 0) {
+    console.error(problems.map((p) => p.message).join('\n'));
     prompt.close();
     process.exit(1);
   }
@@ -76,8 +102,12 @@ async function main() {
   }
 
   const { hash, salt } = await hashPassword(pwd);
+  // The outgoing hash joins the history BEFORE it is overwritten, so the
+  // reuse rule holds across shell and web resets alike.
+  users[idx].password_history = pol.M.nextPasswordHistory(users[idx], pol.policy);
   users[idx].password_hash = hash;
   users[idx].password_salt = salt;
+  users[idx].password_changed_at = new Date().toISOString();
   // Sign the account out everywhere, as the web reset does. A password reset
   // from the shell is most often the response to a compromised account, and
   // leaving the intruder's session alive for another day defeated it.

@@ -164,8 +164,6 @@ export const orders = {
   'admin.orders.downloadsReset': 'Reset count',
   'admin.orders.downloadsGrant': 'Grant downloads',
   'admin.orders.downloadsNone': 'No downloads granted yet. They are granted when the order is processing or completed.',
-  'admin.orders.downloadsLogEmpty': 'Not downloaded yet.',
-  'admin.orders.downloadsLogTitle': 'Download log',
   'admin.orders.downloadsRevokeConfirm': 'Revoke this customer’s access to these files?',
   'admin.orders.downloadsResetConfirm': 'Reset the download count to 0?',
   'admin.orders.downloadsFailed': 'Could not update the downloads.',

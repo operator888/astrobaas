@@ -402,22 +402,34 @@ export default {
 | `settings` | Every setting, read by core (a copy). |
 | `key` | `astrobaas:<record id>` — the same on every attempt at this record. Send it to your provider as its idempotency key. |
 | `attempt` | 1 on the first call to you for this record, 2 on the first retry … |
-| `reportLateSuccess({ number?, identifiers? })` | Tell core about a success that arrived after it stopped waiting. See below. |
+| `reportLateSuccess({ number?, number_source?, identifiers?, pdf?, document_id? })` | Tell core about a success that arrived after it stopped waiting. See below. |
 
 **What it answers** — exactly one of:
 
 | Answer | Meaning | What the record shows |
 |---|---|---|
-| `{ ok: true, number?, identifiers? }` | Issued. | `issued`, your number as the document number. |
+| `{ ok: true, number?, number_source?, identifiers?, pdf?, document_id? }` | Issued. | `issued`, your number as THE document number (`record.number`, `record.number_source`). |
 | `{ ok: false, error, retryable?: true }` | You tried and failed. `retryable` says a later call under the same key may succeed. | `issue failed` with `error`; with `retryable`, the next automatic attempt. |
 | `{ ok: false, declined: true, reason }` | **"Not mine."** You do not issue this record, and sent nothing anywhere. | Not a failure: see below. |
 
 - Core **claims** the record (`issuer.status: 'issuing'`) with a compare-and-set
   before calling you, so two finalisations at once — or two sweeps — call you
   once; it stores your answer only over its own claim.
-- `number` is printed on the PDF as the document number; it is the only invoice
-  number a record ever shows. String `identifiers` (at most 20) are kept and
-  printed beneath it.
+- `number` is printed on the PDF as the document number and stored as
+  `record.number`, with `record.number_source` = your `number_source` (an
+  issuer-id-shaped string) or, by default, your issuer id. **Core then assigns
+  no number of its own** to that record: one document, one number, one
+  authority. String `identifiers` (at most 20) are kept and printed beneath it.
+- `pdf` — your OWN PDF of the document. Give one of: `url` (`https://…` or a
+  site-relative `/…`; the PDF route redirects to it) or `private_ref` (a path
+  RELATIVE to the private uploads root, ending `.pdf`, e.g.
+  `finance/2026/RE-2026-0001.pdf`; core streams it to staff and to the buyer's
+  receipt token). Core then serves it instead of rendering and archiving its
+  own. A `private_ref` that would leave the root is dropped, and core archives
+  its render instead. `document_id` (≤ 200 chars) is kept as
+  `issuer.document_id`.
+- These fields are additive (2026-10-26); an issuer written before them is
+  unchanged.
 - Issuing never runs inside a checkout, refund or webhook request: the
   automatic path runs after the response, and retries run on the scheduler.
 - A record marked `issued_externally` (staff, or an order carrying
@@ -428,7 +440,7 @@ export default {
 **Declining, and the order issuers are asked in.** A record is still issued by
 ONE issuer; the first that does not decline owns it.
 
-1. No issuer active: none; the shop's internal reference applies.
+1. No issuer active: none; the record takes core's own number (below).
 2. One active, none chosen: that one.
 3. More than one active, none chosen under **Settings → Invoices**
    (`invoice_issuer`): nobody is called, and the record says the shop must
@@ -442,8 +454,24 @@ ONE issuer; the first that does not decline owns it.
    so, and a person marks the record issued elsewhere.
 5. Every issuer declined: the record is treated exactly as with no issuer — its
    state stays `final` (not `issue failed`), the reasons are kept in
-   `issuer.declined`, and the internal reference is attached when the shop
-   switched one on. **Issue again** asks again (your switch may be on now).
+   `issuer.declined`, and it takes core's own number in the same atomic write
+   that records the decline — and then it has its one number, so **Issue again**
+   is refused for it. With core numbering off it stays unnumbered, and **Issue
+   again** asks again (your switch may be on now).
+
+**Core numbering, when no issuer claims a record.** With
+`invoice_numbering: 'core'` (the default on a fresh install; a shop upgraded
+from before migration 17 starts with it off unless it used the old internal
+reference) a final invoice or credit memo that
+no active issuer claims takes the next number of its series
+(`invoice_number_pattern`, default `INV-{YYYY}-{SEQ:5}`; `credit_memo_number_pattern`,
+default `CM-{YYYY}-{SEQ:5}`), stored with `number_source: 'core'`. The number is
+taken in the SAME atomic write that stores the record
+(`Storage.compareAndSetOrderInvoiceRecordsNumbered`), so the series is gapless
+and never reused on every driver. A record an issuer is issuing, issued or
+failed on never takes one. `invoice_numbering: 'off'` keeps records unnumbered
+(the PDF says it is not a tax document) — for a jurisdiction where only a
+licensed provider may number invoices.
 
 A **credit memo** does not walk this order: it goes to the issuer that issued
 its sale, and to no other. Against a sale every issuer declined, the credit is

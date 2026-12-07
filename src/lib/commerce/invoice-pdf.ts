@@ -11,22 +11,23 @@
  * The heading and the first line follow the record's STATE, never a choice
  * made here:
  *
- *  - issued by an issuer → "Invoice" / "Credit note", with the issuer's
- *    document number and identifiers. That number is the only document number
- *    this file ever prints.
- *  - anything else (no issuer, a failed issue, issued elsewhere, a draft) →
- *    "Invoice record" / "Credit memo record", the line saying it is NOT a tax
- *    document, and no document number. The shop's internal reference, when it
- *    has one, is printed under a label that says it is not an invoice number.
+ *  - NUMBERED — issued by an issuer, or numbered by core when no issuer
+ *    claims it (`isIssuedDocument`) → "Invoice" / "Credit note", with THE
+ *    document number (`documentNumberOf`), the issuer's identifiers, the due
+ *    date, the payment terms.
+ *  - anything else (numbering off, a failed or pending issue, issued
+ *    elsewhere, a draft) → "Invoice record" / "Credit memo record", the line
+ *    saying it is NOT a tax document, and no document number. A legacy
+ *    internal reference is printed under a label that says it is not an
+ *    invoice number.
  *
- * AstroBaaS is not a fiscal device (owner decision, see `Address.tax_id`). A
- * PDF that looked like an invoice without anyone having issued one would be
- * the liability `receipt.ts` describes, with a number on it.
+ * The template — logo, payment terms, footer — is passed in (`template`), so
+ * this module stays free of I/O and a test renders it with no filesystem.
  */
 import { PDFDocument, rgb, type PDFPage } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import { wrap } from './receipt-pdf';
-import { isIssuedDocument } from './invoice-records-rules';
+import { documentNumberOf, isIssuedDocument } from './invoice-records-rules';
 import type { InvoiceDocument, InvoiceParty } from '../../core/models';
 import type { PublicStrings } from '../i18n/public-strings';
 import { fill } from '../i18n/public-strings';
@@ -35,10 +36,16 @@ export interface InvoicePdfContext {
   strings: PublicStrings['invoice'];
   /** The order's human number, e.g. OG-1042. */
   orderNumber: string;
+  /** The document's date as printed (`YYYY-MM-DD`, the shop's timezone). Default: the UTC date. */
+  date?: string;
   /** Formats minor units in the record's currency. */
   money: (cents: number) => string;
   /** The issuer's display name, when one issued it. */
   issuerLabel?: string;
+  /** The shop's template: free text under the totals and at the foot, and a PNG logo. */
+  template?: { paymentTerms?: string; footer?: string; logo?: Uint8Array | null };
+  /** For a credit memo: the document number of the invoice it credits. */
+  creditedNumber?: string;
   /**
    * Test seam: every string drawn is pushed here. A PDF's text is glyph ids
    * in a subsetted font, so the bytes cannot be searched for words (see
@@ -55,9 +62,12 @@ const RULE = rgb(0.85, 0.87, 0.89);
 const ALERT = rgb(0.6, 0.1, 0.1);
 
 /** `receiptPdfFilename`'s rule: only characters that cannot break the header. */
-export function invoicePdfFilename(doc: Pick<InvoiceDocument, 'id' | 'kind'>, orderNumber: unknown): string {
+export function invoicePdfFilename(doc: Pick<InvoiceDocument, 'id' | 'kind'>, orderNumber: unknown, documentNumber?: string | null): string {
+  const clean = (v: unknown) => String(v ?? '').replace(/[^A-Za-z0-9_-]/g, '');
+  const num = clean(documentNumber);
+  if (num) return `${doc.kind === 'credit_memo' ? 'credit-note' : 'invoice'}-${num}.pdf`;
   const base = doc.kind === 'credit_memo' ? 'credit-memo' : 'invoice-record';
-  const n = String(orderNumber ?? '').replace(/[^A-Za-z0-9_-]/g, '');
+  const n = clean(orderNumber);
   const k = /\.((?:inv|cm)-\d+)$/.exec(doc.id)?.[1] ?? '';
   return `${base}${n ? `-${n}` : ''}${k ? `-${k}` : ''}.pdf`;
 }
@@ -132,6 +142,19 @@ export async function invoicePdfBytes(
     }
   };
 
+  // ---- the logo, top right ------------------------------------------------
+  if (ctx.template?.logo) {
+    try {
+      const img = await pdf.embedPng(ctx.template.logo);
+      const scale = Math.min(160 / img.width, 56 / img.height, 1);
+      const w = img.width * scale;
+      const h = img.height * scale;
+      page.drawImage(img, { x: right - w, y: PAGE.height - MARGIN - h + 8, width: w, height: h });
+    } catch {
+      /* an unreadable logo is left out, never the document */
+    }
+  }
+
   // ---- heading and what this document is --------------------------------
   const { heading, disclaimer } = invoiceHeading(doc, s);
   y -= 24;
@@ -141,18 +164,20 @@ export async function invoicePdfBytes(
   if (doc.status === 'cancelled') para(s.cancelled, 10, ALERT);
   if (disclaimer) para(disclaimer, 9.5, ALERT);
 
-  if (isIssuedDocument(doc) && doc.issuer) {
-    if (doc.issuer.number) para(`${s.documentNo}: ${doc.issuer.number}`, 11);
+  const number = documentNumberOf(doc);
+  if (number) para(`${doc.kind === 'credit_memo' ? s.creditNoteNo : s.invoiceNo}: ${number}`, 11);
+  if (isIssuedDocument(doc) && doc.issuer?.status === 'issued') {
     if (ctx.issuerLabel) para(fill(s.issuedBy, { issuer: ctx.issuerLabel }), 9, MUTED);
     for (const [k, v] of Object.entries(doc.issuer.identifiers ?? {})) para(`${k}: ${v}`, 8.5, MUTED);
   }
+  if (number && doc.kind === 'invoice' && doc.due_at) para(`${s.dueDate}: ${doc.due_at}`, 10);
   if (doc.issued_externally) {
     para(doc.issued_externally.number
       ? fill(s.issuedElsewhereAs, { number: doc.issued_externally.number })
       : s.issuedElsewhere, 9, MUTED);
   }
   if (doc.internal_reference) para(`${s.internalReference}: ${doc.internal_reference}`, 9, MUTED);
-  if (doc.kind === 'credit_memo') para(fill(s.credits, { id: doc.invoice_record_id }), 9, MUTED);
+  if (doc.kind === 'credit_memo') para(fill(s.credits, { id: ctx.creditedNumber || doc.invoice_record_id }), 9, MUTED);
 
   // ---- parties ------------------------------------------------------------
   y -= 8;
@@ -178,7 +203,7 @@ export async function invoicePdfBytes(
 
   room(30);
   text(`${s.orderNo}: ${ctx.orderNumber}`, MARGIN, 10);
-  textRight(`${s.date}: ${String(doc.finalised_at ?? doc.created_at).slice(0, 10)}`, right, 10);
+  textRight(`${s.date}: ${ctx.date ?? String(doc.finalised_at ?? doc.created_at).slice(0, 10)}`, right, 10);
   y -= 13;
   text(`${s.record}: ${doc.id}`, MARGIN, 8.5, MUTED);
   y -= 10;
@@ -256,6 +281,25 @@ export async function invoicePdfBytes(
   totalRow(s.netTotal, ctx.money(doc.net_cents), 10, MUTED);
   totalRow(s.vat, ctx.money(doc.tax_cents), 10, MUTED);
   totalRow(s.total, ctx.money(doc.total_cents), 13);
+
+  // ---- payment terms (an invoice that is a document, not a memo) ------------
+  if (number && doc.kind === 'invoice' && ctx.template?.paymentTerms) {
+    y -= 10;
+    para(s.paymentTerms, 9, MUTED);
+    for (const l of ctx.template.paymentTerms.split(/\r?\n/)) para(l, 9.5);
+  }
+
+  // ---- the footer, on every page ----------------------------------------------
+  const footer = ctx.template?.footer?.trim();
+  if (footer) {
+    const flines = footer.split(/\r?\n/).flatMap((l) => wrap(l, font, 7.5, width)).slice(0, 3);
+    for (const p of pdf.getPages()) {
+      flines.forEach((l, i) => {
+        ctx.trace?.push(l);
+        p.drawText(l, { x: MARGIN, y: MARGIN - 30 - i * 9, size: 7.5, font, color: MUTED });
+      });
+    }
+  }
 
   const pages = pdf.getPages();
   if (pages.length > 1) {

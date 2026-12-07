@@ -4,8 +4,10 @@ import { ApiResponseBuilder } from '../../../lib/api-response';
 import { validate } from '../../../lib/validate';
 import { recordAudit, AUDIT } from '../../../lib/audit';
 import { ROLES } from '../../../core/models';
+import { checkNewPassword, passwordFields, passwordPolicyRefusal, auditPasswordRefusal } from '../../../lib/password-change';
 import {
-  hashPassword,
+  SWITCH_COOKIE,
+  verifySwitchBack,
   signSession,
   serializeCookie,
   cookieSecure,
@@ -14,7 +16,7 @@ import {
   toPublicUser,
 } from '../../../lib/auth';
 
-export const POST: APIRoute = async ({ request, locals }) => {
+export const POST: APIRoute = async ({ request, locals, cookies }) => {
   try {
     await LocalDB.init();
     const session = locals.user;
@@ -69,7 +71,8 @@ export const POST: APIRoute = async ({ request, locals }) => {
       },
       role: { type: 'enum', values: ROLES as unknown as string[], optional: true },
       status: { type: 'enum', values: ['active', 'inactive'], optional: true },
-      password: { type: 'string', min: 8, max: 200, optional: true },
+      // Length is the password policy's call; this only bounds the payload.
+      password: { type: 'string', min: 1, max: 200, optional: true },
       avatar: { type: 'string', max: 500, optional: true },
       // Declared, so it is validated and stored — a flag the profile screen
       // wrote and the schema did not declare would be dropped by validate() and
@@ -105,10 +108,54 @@ export const POST: APIRoute = async ({ request, locals }) => {
     }
 
     const updates: Record<string, any> = { ...rest };
+    const ownPassword = session.id === id;
+    // The record the write is based on: `target`, or the re-read below when a
+    // password is being set (so session_version is bumped from what is stored
+    // NOW, not from a read taken before the slow checks).
+    let base = target;
     if (password) {
-      const { hash, salt } = await hashPassword(password);
-      updates.password_hash = hash;
-      updates.password_salt = salt;
+      // NOT UNDER A SWITCHED SESSION. An admin acting as a colleague ("switch
+      // user") holds a real session AS that colleague, so `ownPassword` would be
+      // true and the reuse check would answer the admin's guesses about the
+      // colleague's old passwords. Refused outright: to set someone's password,
+      // switch back and do it as an admin (the policy applies, reuse is not
+      // asked). The signed `act` claim is the signal; the switch-back cookie is
+      // a fallback for a token minted before the claim existed.
+      const legacyBack = verifySwitchBack(cookies?.get(SWITCH_COOKIE)?.value);
+      const switchedBy = locals.switchedBy
+        ?? (legacyBack && legacyBack.acting === session.id ? legacyBack.uid : undefined);
+      if (switchedBy) {
+        auditPasswordRefusal({ actor: switchedBy, target: id, ip: locals.ip, via: 'switched', problems: [] });
+        return ApiResponseBuilder.forbidden(
+          'Passwords cannot be changed while you are acting as another user. Switch back to your own account first.',
+        );
+      }
+      // The password policy (lib/password-change.ts). Reuse is checked only
+      // when the account's OWNER is choosing: for an admin setting someone
+      // else's, "you used that recently" would tell the admin about another
+      // person's past passwords. The email checked against is the one the
+      // account will have AFTER this edit.
+      const { policy, problems } = await checkNewPassword({
+        password,
+        user: { ...target, email: (rest as any).email ?? target.email },
+        checkReuse: ownPassword,
+      });
+      if (problems.length > 0) {
+        auditPasswordRefusal({ actor: session.id, target: id, ip: locals.ip, via: ownPassword ? 'self' : 'admin', problems });
+        return passwordPolicyRefusal(problems);
+      }
+      // KNOWN GAP, narrowed: `target` was read before the (slow) checks, and
+      // the storage layer has no compare-and-set for users. If the password
+      // changed in between (a second tab, a reset link), building the history
+      // from the stale read would drop the interim password from it. Re-read
+      // and refuse in that case; the window left is the gap between this read
+      // and the write below, a few milliseconds, not the PBKDF2 checks.
+      const fresh = await LocalDB.getUser(id);
+      if (!fresh || fresh.password_hash !== target.password_hash) {
+        return ApiResponseBuilder.error(409, 'The password was changed meanwhile. Reload and try again.');
+      }
+      base = fresh;
+      Object.assign(updates, await passwordFields(fresh, password, policy));
     }
 
     // Revoke existing sessions when a security-relevant field changes: password,
@@ -117,7 +164,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
     const roleChanged = (rest as any).role && (rest as any).role !== target.role;
     const deactivated = (rest as any).status === 'inactive' && target.status === 'active';
     if (password || roleChanged || deactivated) {
-      updates.session_version = (target.session_version ?? 0) + 1;
+      updates.session_version = (base.session_version ?? 0) + 1;
     }
 
     const user = await LocalDB.updateUser(id, updates);
@@ -136,6 +183,14 @@ export const POST: APIRoute = async ({ request, locals }) => {
         },
       });
     }
+    if (password) {
+      recordAudit(AUDIT.PASSWORD_CHANGE, {
+        actor: session.id,
+        target: id,
+        ip: locals.ip,
+        metadata: { via: ownPassword ? 'self' : 'admin' },
+      });
+    }
     // Was `const { password_hash, password_salt, ...safe } = user` — which left
     // `two_factor` (TOTP secret + backup-code hashes) in the response. Same
     // shared sanitiser as every other user-returning route.
@@ -145,7 +200,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
     // If the acting user bumped their OWN session_version (e.g. self password
     // change), re-issue their cookie so they aren't logged out of this session.
     if (updates.session_version !== undefined && session.id === id) {
-      const token = signSession({ uid: user.id, role: user.role, sv: updates.session_version });
+      const token = signSession({ uid: user.id, role: user.role, sv: updates.session_version, ...(locals.switchedBy ? { act: locals.switchedBy } : {}) });
       res.headers.append(
         'Set-Cookie',
         serializeCookie(SESSION_COOKIE, token, {

@@ -1,0 +1,165 @@
+---
+/**
+ * The downloads report: every download attempt in the download log
+ * (lib/commerce/download-log.ts), filtered ON THE SERVER by date, product,
+ * customer, order and outcome, newest first, paged by cursor — and the same
+ * filters as a CSV export (`/api/orders/downloads?format=csv`).
+ *
+ * Under /admin/orders, so it has the Orders page's roles (admin, manager):
+ * the log holds addresses and browsers, the same personal data as an order.
+ */
+import AdminLayout from '../../../layouts/AdminLayout.astro';
+import { LocalDB } from '../../../lib/localdb';
+import { canOpenAdminPage } from '../../../lib/admin-access';
+import {
+  DownloadReportFilterError, downloadReport, parseReportFilters, type DownloadReport,
+} from '../../../lib/commerce/download-log';
+import { isDownloadableProduct } from '../../../lib/commerce/download-entitlements';
+import { DOWNLOAD_OUTCOMES, type DownloadOutcome, type Product } from '../../../core/models';
+
+await LocalDB.init();
+const user = Astro.locals.user;
+if (!canOpenAdminPage('/admin/orders/downloads', user?.role)) {
+  return Astro.redirect('/admin');
+}
+const t = Astro.locals.t;
+const adminLocale = Astro.locals.uiLocale ?? undefined;
+
+const params = Astro.url.searchParams;
+const { filters, errors } = parseReportFilters(params);
+// Unusable filters are SHOWN, never silently dropped: a report "for one
+// customer" that quietly became everyone's would be the wrong evidence.
+let report: DownloadReport | null = null;
+if (!errors.length) {
+  try {
+    report = await downloadReport({ ...filters, limit: filters.limit ?? 100 });
+  } catch (err) {
+    if (!(err instanceof DownloadReportFilterError)) throw err;
+    errors.push(err.message);
+  }
+}
+const products = ((await LocalDB.getProducts()) as Product[])
+  .filter((p) => isDownloadableProduct(p) || p.id === filters.product_id)
+  .sort((a, b) => a.name.localeCompare(b.name));
+
+const outcomeKey: Record<DownloadOutcome, string> = {
+  success: 'admin.downloads.outcomeSuccess',
+  expired: 'admin.downloads.outcomeExpired',
+  limit_reached: 'admin.downloads.outcomeLimitReached',
+  revoked: 'admin.downloads.outcomeRevoked',
+  not_found: 'admin.downloads.outcomeNotFound',
+  not_available: 'admin.downloads.outcomeNotAvailable',
+  file_missing: 'admin.downloads.outcomeFileMissing',
+  busy: 'admin.downloads.outcomeBusy',
+};
+
+/** The current filters as a query string, without paging, plus `extra`. */
+const withParams = (extra: Record<string, string>) => {
+  const q = new URLSearchParams();
+  for (const k of ['from', 'to', 'product_id', 'customer', 'order', 'outcome']) {
+    const v = params.get(k);
+    if (v) q.set(k, v);
+  }
+  for (const [k, v] of Object.entries(extra)) q.set(k, v);
+  const s = q.toString();
+  return s ? `?${s}` : '';
+};
+const csvHref = `/api/orders/downloads${withParams({ format: 'csv' })}`;
+const olderHref = report?.next_cursor ? `/admin/orders/downloads${withParams({ cursor: report.next_cursor })}` : null;
+const isPaged = !!params.get('cursor');
+const firstHref = `/admin/orders/downloads${withParams({})}`;
+const inputCls = 'mt-1 w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500';
+---
+
+<AdminLayout title={t('admin.downloads.title')}>
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+    <p class="text-sm mb-2"><a href="/admin/orders" class="text-blue-700 underline">{t('admin.downloads.backToOrders')}</a></p>
+    <h1 class="text-2xl font-semibold text-gray-900 mb-2">{t('admin.downloads.title')}</h1>
+    <p class="text-sm text-gray-500 mb-6">{t('admin.downloads.intro')}</p>
+
+    <form method="get" action="/admin/orders/downloads" id="dl-filters"
+      class="mb-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 bg-white border border-gray-200 rounded-xl p-4">
+      <label class="text-sm text-gray-600">{t('admin.downloads.filterFrom')}
+        <input name="from" type="date" value={params.get('from') ?? ''} class={inputCls} />
+      </label>
+      <label class="text-sm text-gray-600">{t('admin.downloads.filterTo')}
+        <input name="to" type="date" value={params.get('to') ?? ''} class={inputCls} />
+      </label>
+      <label class="text-sm text-gray-600">{t('admin.downloads.filterProduct')}
+        <select name="product_id" class={inputCls}>
+          <option value="">{t('admin.downloads.filterAnyProduct')}</option>
+          {products.map((p) => <option value={p.id} selected={p.id === filters.product_id}>{p.name}</option>)}
+        </select>
+      </label>
+      <label class="text-sm text-gray-600">{t('admin.downloads.filterCustomer')}
+        <input name="customer" type="text" value={params.get('customer') ?? ''} class={inputCls} />
+      </label>
+      <label class="text-sm text-gray-600">{t('admin.downloads.filterOrder')}
+        <input name="order" type="text" value={params.get('order') ?? ''} class={inputCls} />
+      </label>
+      <label class="text-sm text-gray-600">{t('admin.downloads.filterOutcome')}
+        <select name="outcome" class={inputCls}>
+          <option value="">{t('admin.downloads.filterAnyOutcome')}</option>
+          {DOWNLOAD_OUTCOMES.map((o) => <option value={o} selected={o === filters.outcome}>{t(outcomeKey[o])}</option>)}
+        </select>
+      </label>
+      <div class="sm:col-span-2 lg:col-span-6 flex flex-wrap items-center gap-3">
+        <button type="submit" class="px-3 py-2 bg-gray-800 hover:bg-gray-900 text-white text-sm rounded-lg">{t('admin.downloads.apply')}</button>
+        <a href="/admin/orders/downloads" class="px-3 py-2 text-gray-600 hover:text-gray-900 text-sm">{t('admin.downloads.reset')}</a>
+        <a href={csvHref} id="dl-export" class="px-3 py-2 border border-gray-300 rounded-lg text-sm hover:bg-gray-50" download>{t('admin.downloads.exportCsv')}</a>
+        {report && <span id="dl-total" class="text-sm text-gray-500" data-total={report.total}>{t('admin.downloads.total', { count: report.total })}</span>}
+      </div>
+    </form>
+
+    {errors.length > 0 && (
+      <p id="dl-errors" class="mb-4 text-sm text-red-700">{t('admin.downloads.invalidFilter', { details: errors.join('; ') })}</p>
+    )}
+
+    {report && (
+      <div class="bg-white border border-gray-200 rounded-xl overflow-x-auto">
+        <table class="min-w-full text-sm" id="dl-report">
+          <thead class="bg-gray-50 text-gray-500">
+            <tr>
+              <th class="px-3 py-2 text-left font-medium">{t('admin.downloads.colAt')}</th>
+              <th class="px-3 py-2 text-left font-medium">{t('admin.downloads.colOrder')}</th>
+              <th class="px-3 py-2 text-left font-medium">{t('admin.downloads.colItem')}</th>
+              <th class="px-3 py-2 text-left font-medium">{t('admin.downloads.colFile')}</th>
+              <th class="px-3 py-2 text-left font-medium">{t('admin.downloads.colOutcome')}</th>
+              <th class="px-3 py-2 text-right font-medium">{t('admin.downloads.colBytes')}</th>
+              <th class="px-3 py-2 text-left font-medium">{t('admin.downloads.colIp')}</th>
+              <th class="px-3 py-2 text-left font-medium">{t('admin.downloads.colUa')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {report.rows.length === 0 && (
+              <tr><td colspan="8" class="px-3 py-6 text-center text-gray-500">{t('admin.downloads.none')}</td></tr>
+            )}
+            {report.rows.map((r) => (
+              <tr class="border-t border-gray-100 align-top" data-outcome={r.outcome}>
+                <td class="px-3 py-2 tabular-nums whitespace-nowrap">{new Date(r.at).toLocaleString(adminLocale)}</td>
+                <td class="px-3 py-2"><a class="text-blue-700 underline" href={`/admin/orders/downloads?order=${encodeURIComponent(r.order_id)}`}>{r.order_number ?? r.order_id}</a></td>
+                <td class="px-3 py-2">{r.item ?? r.product_id ?? '—'}</td>
+                <td class="px-3 py-2">{r.file ?? '—'}</td>
+                <td class={`px-3 py-2 whitespace-nowrap ${r.outcome === 'success' ? 'text-green-800' : 'text-red-700'}`}>
+                  {t(outcomeKey[r.outcome] ?? r.outcome)}
+                  {r.delivery === 'redirect' && <span class="text-gray-500"> ({t('admin.downloads.redirected')})</span>}
+                  {r.source === 'migration' && <span class="text-gray-500"> ({t('admin.downloads.migrated')})</span>}
+                </td>
+                <td class="px-3 py-2 text-right tabular-nums">{typeof r.bytes === 'number' ? r.bytes.toLocaleString(adminLocale) : '—'}</td>
+                <td class="px-3 py-2 font-mono text-gray-500 whitespace-nowrap">{r.ip ?? '—'}</td>
+                <td class="px-3 py-2 text-gray-500 break-all max-w-xs">{r.ua ?? '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    )}
+
+    {(olderHref || isPaged) && (
+      <div class="mt-4 flex gap-3 text-sm">
+        {isPaged && <a href={firstHref} class="text-blue-700 underline">{t('admin.downloads.newest')}</a>}
+        {olderHref && <a href={olderHref} id="dl-older" class="text-blue-700 underline">{t('admin.downloads.older')}</a>}
+      </div>
+    )}
+  </div>
+</AdminLayout>

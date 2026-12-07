@@ -10,6 +10,7 @@ import type { LibsqlAdapter } from './storage/libsql-adapter'
 import { runExclusive } from './lease'
 import { applyPostQuery, type PostQuery, type PagedResult } from '../core/post-query'
 import { applyAuditQuery, type AuditQuery } from '../core/audit-query'
+import { pageDownloadLog, matchesDownloadLogQuery, type DownloadLogQuery } from '../core/download-log-query'
 import {
   applyChangeQuery,
   changedFieldNames,
@@ -46,6 +47,8 @@ import type {
   AuditEvent,
   ConsentReceipt,
   ConsentLedgerRow,
+  DownloadLogRow,
+  DownloadOutcome,
   EmailLogEntry,
   PostRevision,
   Product,
@@ -60,7 +63,7 @@ import type {
 } from '../core/models'
 import type {
   Storage, UpdateProductOptions, OrderTransitionGuard, RecentOrdersQuery,
-  PaymentEventClaim, PaymentEventClaimOptions, RefundAppend, OrderTagsWrite, OrderTimelineWrite, IdempotencyClaim, OrderInvoiceRecordsWrite, OrderFieldWrite, OrderCasField, CouponClaimOptions,
+  PaymentEventClaim, PaymentEventClaimOptions, RefundAppend, OrderTagsWrite, OrderTimelineWrite, IdempotencyClaim, OrderInvoiceRecordsWrite, OrderInvoiceRecordsNumberedWrite, DocumentCounterClaim, OrderFieldWrite, OrderCasField, CouponClaimOptions,
 } from '../core/storage'
 import type { RefundRecord, InvoiceDocument } from '../core/models'
 import { ORDER_CAS_FIELDS, COUPON_EMAIL_KEY_RE } from '../core/storage'
@@ -323,6 +326,19 @@ export function getSchemaStatus(): {
 export class LocalDB {
   private static initialized = false
 
+  /**
+   * Run the migrations again, now — after a backup restore replaced the
+   * database under this process. The runner is memoised per process, so a
+   * restored document from an older schema would otherwise run at its old
+   * version until a restart (migration 17, for one, decides whether core
+   * invoice numbering is on; unmigrated, an older shop would start numbering).
+   * Idempotent: on a current database it applies nothing.
+   */
+  static async migrateAfterRestore(): Promise<void> {
+    migrationPromise = null
+    await ensureMigrated()
+  }
+
   static async init() {
     // Relational driver self-initializes (creates tables + seeds) on demand.
     if (sqlBackend) {
@@ -381,6 +397,7 @@ export class LocalDB {
       db.data.auditEvents = db.data.auditEvents ?? []
       db.data.consentReceipts = db.data.consentReceipts ?? []
       db.data.consentLedger = db.data.consentLedger ?? []
+      db.data.downloadLog = db.data.downloadLog ?? []
       db.data.emailLog = db.data.emailLog ?? []
       db.data.postRevisions = db.data.postRevisions ?? []
       db.data.products = db.data.products ?? []
@@ -1044,6 +1061,13 @@ export class LocalDB {
     if (sqlBackend) return sqlBackend.getOrder(id)
     return (await this.commerceList<Order>('orders')).find(o => o.id === id) ?? null
   }
+  /** One list read for many ids — see Storage.getOrdersByIds. */
+  static async getOrdersByIds(ids: readonly string[]): Promise<Order[]> {
+    if (sqlBackend) return sqlBackend.getOrdersByIds(ids)
+    if (!ids.length) return []
+    const want = new Set(ids)
+    return (await this.commerceList<Order>('orders')).filter(o => want.has(o.id))
+  }
   static async createOrder(o: Omit<Order, 'id' | 'created_at' | 'updated_at'>) {
     if (sqlBackend) return sqlBackend.createOrder(o)
     return this.commerceCreate<Order>('orders', 'order', o)
@@ -1200,6 +1224,58 @@ export class LocalDB {
   ): Promise<OrderInvoiceRecordsWrite> {
     if (sqlBackend) return sqlBackend.compareAndSetOrderInvoiceRecords(id, expected, next)
     return compareAndSetOrderArray(id, 'invoice_records', expected, next)
+  }
+
+  /**
+   * The lowdb and doc-blob half of Storage.compareAndSetOrderInvoiceRecordsNumbered:
+   * the comparison, the counter reads, the record write and the counter
+   * writes in ONE locked() hold and ONE db.write(), so a number is taken
+   * exactly when a record carrying it is stored.
+   */
+  static async compareAndSetOrderInvoiceRecordsNumbered(
+    id: string, expected: unknown, counters: readonly DocumentCounterClaim[], build: (numbers: number[]) => InvoiceDocument[],
+  ): Promise<OrderInvoiceRecordsNumberedWrite> {
+    if (sqlBackend) return sqlBackend.compareAndSetOrderInvoiceRecordsNumbered(id, expected, counters, build)
+    return locked(async () => {
+      await db.read()
+      const data = db.data as any
+      const rows = (data?.orders ?? []) as Order[]
+      const idx = rows.findIndex(o => o.id === id)
+      if (idx < 0) return { outcome: 'missing' } as const
+      const stored = rows[idx]
+      if (JSON.stringify((stored as any).invoice_records) !== JSON.stringify(expected)) return { outcome: 'changed' } as const
+      if (!data.counters || typeof data.counters !== 'object') data.counters = {}
+      const taken: Record<string, number> = {}
+      const numbers = counters.map((c) => {
+        const cur = taken[c.name] ?? (Number.isFinite(Number(data.counters[c.name])) ? Number(data.counters[c.name]) : 0)
+        const n = Math.max(cur + 1, Math.max(1, Math.floor(c.start) || 1))
+        taken[c.name] = n
+        return n
+      })
+      const next = build(numbers)
+      const updated: Order = { ...stored, updated_at: new Date().toISOString() }
+      if (next.length) (updated as any).invoice_records = JSON.parse(JSON.stringify(next))
+      else delete (updated as any).invoice_records
+      rows[idx] = updated
+      for (const [name, n] of Object.entries(taken)) data.counters[name] = n
+      counters.forEach((c, i) => {
+        for (const other of c.also ?? []) {
+          const cur = Number(data.counters[other])
+          data.counters[other] = Math.max(Number.isFinite(cur) ? cur : 0, numbers[i])
+        }
+      })
+      appendChange(db.data!, 'order', id, 'update', updated, ['invoice_records'])
+      await db.write()
+      return { outcome: 'applied', order: updated, numbers } as const
+    })
+  }
+
+  /** Storage.peekSequence: a counter's current value, 0 when never used. */
+  static async peekSequence(name: string): Promise<number> {
+    if (sqlBackend) return sqlBackend.peekSequence(name)
+    await db.read()
+    const v = Number((db.data as any)?.counters?.[name])
+    return Number.isFinite(v) ? v : 0
   }
 
   /** The lowdb and doc-blob half of Storage.compareAndSetOrderTimeline: one locked() hold. */
@@ -2548,6 +2624,106 @@ export class LocalDB {
         return { ...rest, email: replacement, erased_at: erasedAt }
       })
       if (n > 0) await db.write()
+      return n
+    })
+  }
+
+  /* ---------- download log ---------- */
+
+  /**
+   * One download attempt (lib/commerce/download-log.ts). Its own collection —
+   * NOT a custom entity, whose writes go to the public change feed, and not on
+   * the order, which capped it at 50. Bounded by the retention purge, not by a
+   * ring: a ring would silently drop the evidence a dispute needs. An id that
+   * already exists is left alone (the migration re-runs safely).
+   */
+  static async appendDownloadLog(row: DownloadLogRow): Promise<boolean> {
+    if (sqlBackend) return sqlBackend.appendDownloadLog(row)
+    return locked(async () => {
+      await db.read()
+      if (!db.data) throw new Error('database not initialised')
+      if (!db.data.downloadLog) db.data.downloadLog = []
+      if (db.data.downloadLog.some(r => r.id === row.id)) return false
+      db.data.downloadLog.push(JSON.parse(JSON.stringify(row)))
+      await db.write()
+      return true
+    })
+  }
+
+  /** Many rows in ONE locked write: the migration's batch. Insert-or-ignore on each id. */
+  static async appendDownloadLogRows(rows: readonly DownloadLogRow[]): Promise<number> {
+    if (sqlBackend) return sqlBackend.appendDownloadLogRows(rows)
+    if (!rows.length) return 0
+    return locked(async () => {
+      await db.read()
+      if (!db.data) throw new Error('database not initialised')
+      if (!db.data.downloadLog) db.data.downloadLog = []
+      const have = new Set(db.data.downloadLog.map(r => r.id))
+      let n = 0
+      for (const row of rows) {
+        if (have.has(row.id)) continue
+        have.add(row.id)
+        db.data.downloadLog.push(JSON.parse(JSON.stringify(row)))
+        n += 1
+      }
+      if (n > 0) await db.write()
+      return n
+    })
+  }
+
+  static async queryDownloadLog(query: DownloadLogQuery) {
+    if (sqlBackend) return sqlBackend.queryDownloadLog(query)
+    return locked(async () => {
+      await db.read()
+      const page = pageDownloadLog(db.data?.downloadLog || [], query)
+      return JSON.parse(JSON.stringify(page)) as typeof page
+    })
+  }
+
+  static async countDownloadLog(query: DownloadLogQuery): Promise<Partial<Record<DownloadOutcome, number>>> {
+    if (sqlBackend) return sqlBackend.countDownloadLog(query)
+    return locked(async () => {
+      await db.read()
+      const out: Partial<Record<DownloadOutcome, number>> = {}
+      const ids = query.order_ids ? new Set(query.order_ids) : undefined
+      for (const r of db.data?.downloadLog || []) {
+        if (matchesDownloadLogQuery(r, query, ids)) out[r.outcome] = (out[r.outcome] ?? 0) + 1
+      }
+      return out
+    })
+  }
+
+  /** The erasure's rewrite: ip and ua go, the row (and so the count) stays. */
+  static async scrubDownloadLog(orderIds: readonly string[], erasedAt: string): Promise<number> {
+    if (sqlBackend) return sqlBackend.scrubDownloadLog(orderIds, erasedAt)
+    if (!orderIds.length) return 0
+    const ids = new Set(orderIds)
+    return locked(async () => {
+      await db.read()
+      if (!db.data?.downloadLog) return 0
+      let n = 0
+      db.data.downloadLog = db.data.downloadLog.map(r => {
+        if (!ids.has(r.order_id) || (r.ip === undefined && r.ua === undefined)) return r
+        n += 1
+        const { ip: _ip, ua: _ua, ...rest } = r
+        return { ...rest, erased_at: erasedAt }
+      })
+      if (n > 0) await db.write()
+      return n
+    })
+  }
+
+  static async purgeDownloadLog(before: string): Promise<number> {
+    if (sqlBackend) return sqlBackend.purgeDownloadLog(before)
+    return locked(async () => {
+      await db.read()
+      if (!db.data?.downloadLog) return 0
+      const kept = db.data.downloadLog.filter(r => !(r.at < before))
+      const n = db.data.downloadLog.length - kept.length
+      if (n > 0) {
+        db.data.downloadLog = kept
+        await db.write()
+      }
       return n
     })
   }

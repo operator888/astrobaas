@@ -105,7 +105,7 @@ export async function runLexwareImport(fin: Finance, opts: LexwareImportOptions,
       const ref = `lexware:${v.id}`;
       if (await fin.store.get(COL.refs, ref)) { bump('invoices_skipped'); continue; }
       try {
-        await importOneVoucher(fin, client, v, byLexId);
+        for (const note of await importOneVoucher(fin, client, v, byLexId)) job.messages.push(`${v.voucherNumber}: ${note}`);
         bump('invoices');
       } catch (e) {
         job.messages.push(`${v.voucherNumber}: ${(e as Error).message}`);
@@ -120,7 +120,8 @@ export async function runLexwareImport(fin: Finance, opts: LexwareImportOptions,
   return job;
 }
 
-async function importOneVoucher(fin: Finance, client: LexwareClient, v: LxVoucher, contacts: Map<string, Contact>) {
+async function importOneVoucher(fin: Finance, client: LexwareClient, v: LxVoucher, contacts: Map<string, Contact>): Promise<string[]> {
+  const notes: string[] = [];
   // A number already issued here (by this app, or an earlier import of a
   // different voucher) is never overwritten: that would make two documents
   // share one number and lose the link to the first.
@@ -202,7 +203,14 @@ async function importOneVoucher(fin: Finance, client: LexwareClient, v: LxVouche
       note: 'Imported from Lexware (payment date unknown)', created_at: now,
     });
     await fin.store.put(COL.documents, doc.id, { ...doc, paid_cents: paid } as unknown as Record<string, unknown>);
+    if (company.vat_basis === 'ist') notes.push('payment date unknown — the voucher date was used; check the VAT return (Ist-Versteuerung)');
   }
+  if (status === 'cancelled') {
+    // Whether Lexware also hands over a correction voucher for a voided
+    // invoice is not confirmed; until it is, this one is kept as booked.
+    notes.push('voided in Lexware — imported as cancelled but still counted in the reports; check with the Steuerberater whether a correction voucher exists');
+  }
+  return notes;
 }
 
 /* ------------------------------ CSV contacts ------------------------------ */

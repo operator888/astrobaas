@@ -158,7 +158,12 @@ async function child(M) {
       type: a.headers.get('content-type'), nosniff: a.headers.get('x-content-type-options'),
       cache: a.headers.get('cache-control'), hrefLeaks: JSON.stringify(ent).includes(stored.file.id) || JSON.stringify(ent).includes('cdn.example.com'),
       extStatus: b.status, location: b.headers.get('location'),
-      count: after.download_count, log: after.log?.map((l) => [l.file, l.ip ?? null, typeof l.at]),
+      count: after.download_count,
+      // The history is the download log collection now (oldest first here);
+      // the order keeps only the summary.
+      log: (await LocalDB.queryDownloadLog({ order_ids: [o.id] })).rows.reverse()
+        .map((l) => [l.file, l.ip ?? null, typeof l.at, l.outcome]),
+      onOrder: after.log ?? null, last: typeof after.last_download_at,
     };
   }
 
@@ -200,8 +205,8 @@ async function child(M) {
     const o2 = await paid(p2);
     const t2 = dl.makeDownloadToken(o2.id, { ...o2.entitlements[0], expires_at: null }, 0, 3600000);
     const exp = Date.parse(o2.entitlements[0].expires_at);
-    const before = await dl.claimDownload(t2, null, exp - 86400000);
-    const after = await dl.claimDownload(t2, null, exp + 1000);
+    const before = await dl.claimDownload(t2, exp - 86400000);
+    const after = await dl.claimDownload(t2, exp + 1000);
     out.s4 = { href: href ?? null, state: st, status: r.status, reason: await reason(r), before: before.ok, after: after.ok ? 'ok' : after.code };
   }
 
@@ -227,12 +232,12 @@ async function child(M) {
     let second = null;
     const fired = hook.before(
       (name, args) => name === 'compareAndSetOrderField' && args[0] === o.id && args[1] === 'entitlements',
-      async () => { second = await dl.claimDownload(token, '10.0.0.2'); },
+      async () => { second = await dl.claimDownload(token); },
     );
-    const first = await dl.claimDownload(token, '10.0.0.1');
+    const first = await dl.claimDownload(token);
     hook.disarm();
     const after = (await LocalDB.getOrder(o.id)).entitlements[0];
-    out.s6 = { fired: fired(), first: first.ok ? 'ok' : first.code, second: second?.ok ? 'ok' : second?.code, count: after.download_count, log: after.log.length };
+    out.s6 = { fired: fired(), first: first.ok ? 'ok' : first.code, second: second?.ok ? 'ok' : second?.code, count: after.download_count, log: after.log?.length ?? 0 };
   }
 
   /* ---- S7: refund and cancel revoke; reopening lifts the automatic revocation ---- */
@@ -318,7 +323,7 @@ async function child(M) {
       exhausted: exhausted.status, reset: reset.status, afterReset: afterReset.status,
       revoke: [revoke.status, revoke.json?.data?.entitlements?.[0]?.state], afterRevoke: afterRevoke.status,
       restore: restore.status, afterRestore: afterRestore.status,
-      mgrGet: mgrGet.status, mgrLog: Array.isArray(mgrGet.json?.data?.entitlements?.[0]?.log), mgrPost: mgrPost.status, anon: anon.status,
+      mgrGet: mgrGet.status, mgrLog: Array.isArray(mgrGet.json?.data?.log) && mgrGet.json.data.log.length > 0, mgrPost: mgrPost.status, anon: anon.status,
       bad: bad.status, noEnt: noEnt.status,
       grant: [grant.status, grant.json?.data?.entitlements?.length], audits: audits.length,
     };
@@ -354,9 +359,12 @@ async function child(M) {
     await M.eraseSubject('gdpr-dl@example.com');
     const after = (await LocalDB.getOrder(o.id)).entitlements?.[0];
     const r = await fetchLink(href);
+    const rows = (await LocalDB.queryDownloadLog({ order_ids: [o.id] })).rows;
     out.s12 = {
-      exported: exportText.includes(o.entitlements[0].id) && exportText.includes('203.0.113.200'),
-      ipGone: !JSON.stringify(after ?? {}).includes('203.0.113.200'), logKept: after?.log?.length, reason: after?.revoked_reason,
+      exported: exportText.includes(o.entitlements[0].id) && exportText.includes('203.0.113.200')
+        && Array.isArray(exported.downloads) && exported.downloads.some((d) => d.order_id === o.id),
+      ipGone: !JSON.stringify(after ?? {}).includes('203.0.113.200') && !JSON.stringify(rows).includes('203.0.113.200'),
+      logKept: rows.filter((x) => x.outcome === 'success').length, reason: after?.revoked_reason,
       count: after?.download_count, status: r.status,
     };
   }
@@ -547,8 +555,10 @@ for (const driver of DRIVERS) {
   t('S2: ...with nosniff and no-store', r.s2.nosniff === 'nosniff' && /no-store/.test(r.s2.cache ?? ''));
   t('S2: the buyer\'s list carries neither the private id nor the external url', r.s2.hrefLeaks === false);
   t(`S2: an https file is a 302 to it (${r.s2.extStatus} → ${r.s2.location})`, r.s2.extStatus === 302 && r.s2.location === 'https://cdn.example.com/bonus.zip');
-  t(`S2: both counted and logged with time, file and IP (${j(r.s2.log)})`,
-    r.s2.count === 2 && same(r.s2.log, [['Guide (PDF)', '192.0.2.44', 'string'], ['Bonus', '198.51.100.7', 'string']]));
+  t(`S2: both counted and logged with time, file, IP and outcome (${j(r.s2.log)})`,
+    r.s2.count === 2 && same(r.s2.log, [['Guide (PDF)', '192.0.2.44', 'string', 'success'], ['Bonus', '198.51.100.7', 'string', 'success']]));
+  t(`S2: ...in the download log, not on the order, which keeps the summary (${j(r.s2.onOrder)}, ${r.s2.last})`,
+    r.s2.onOrder === null && r.s2.last === 'string');
 
   t(`S3: LIMIT — 2 allowed, the 3rd refused 403 downloads.limit_reached (${j(r.s3)})`,
     same(r.s3.statuses, [200, 200, 403]) && r.s3.reason === 'downloads.limit_reached');
@@ -563,7 +573,7 @@ for (const driver of DRIVERS) {
     r.s5.ok === 3 && r.s5.refused === 5 && r.s5.other.length === 0 && r.s5.count === 3);
   t(`S6: the interfering download really ran inside the first one's write (${r.s6.fired})`, r.s6.fired === true);
   t(`S6: limit 1, forced interleaving → exactly one granted, the other refused (${j(r.s6)})`,
-    r.s6.second === 'ok' && r.s6.first === 'limit_reached' && r.s6.count === 1 && r.s6.log === 1);
+    r.s6.second === 'ok' && r.s6.first === 'limit_reached' && r.s6.count === 1 && r.s6.log === 0);
 
   t(`S7: a refund revokes (reason refunded) and the link stops (${j(r.s7)})`,
     same(r.s7.refunded, ['refunded', 'string']) && r.s7.status === 403 && r.s7.reason === 'downloads.revoked');
@@ -593,7 +603,7 @@ for (const driver of DRIVERS) {
   t(`S11: a bad token and a download token used as a receipt are 404 (${r.s11.bad}/${r.s11.wrongPurpose})`, r.s11.bad === 404 && r.s11.wrongPurpose === 404);
 
   t(`S12: the subject export carries the entitlement and its log (${r.s12.exported})`, r.s12.exported === true);
-  t(`S12: erasure removes the IP, keeps the count and log times, revokes (${j(r.s12)})`,
+  t(`S12: erasure removes the IP (order and log), keeps the count and the log rows, revokes (${j(r.s12)})`,
     r.s12.ipGone && r.s12.logKept === 1 && r.s12.count === 1 && r.s12.reason === 'erased' && r.s12.status === 403);
 
   t(`S13: a stranger's catalogue names the files and never their location (${j(r.s13)})`,

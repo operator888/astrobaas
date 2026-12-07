@@ -44,6 +44,84 @@ U-20.
 
 ---
 
+## U-23 — transactional emails: one language setting, editable bodies, a new HTML layout
+
+Nothing to do, and no migration runs. What an existing install will notice:
+
+| Before | After | To keep the old behaviour |
+|---|---|---|
+| Emails were English, whatever the site language; money was formatted in the site's default locale | A new staff-only setting, **`email_locale`** (Admin → **Email wording** → Email language), decides the language of every transactional email and its money and date formats. Unset, it is the site default (`SITE_DEFAULT_LOCALE`, else the first of `SITE_LOCALES`), then English. Built-in wording ships in English, Greek and German | Set `email_locale` to `en` |
+| — | **A site whose default locale is not English now sends its emails in that language** (Greek or German built-ins; any other language falls back to the English built-in until you write your own) | Set `email_locale` to `en` |
+| The order confirmation's body was fixed; only its subject was editable | Its body is a template. The prose around the items, the totals, the payment details, the next step, the downloads line and the receipt button can be reworded and reordered per language; those parts are rendered by code from `{{order_lines}}`, `{{order_totals}}`, `{{payment_instructions}}`, `{{next_step}}`, `{{downloads}}` and `{{receipt_link}}`, so a total cannot be retyped. `{{order_number}}`, `{{order_lines}}`, `{{order_totals}}` and `{{payment_instructions}}` are required | — |
+| The owner's new-order notice, the "shipped" email and the "downloads ready" email were fixed | The same mechanism: editable per language around code-rendered blocks (`sale_notify`, `order_shipped`, `downloads_ready`) | — |
+| Templates were one row each, `email_template_<id>` | One row per template and language, `email_template_<id>.<locale>`. The old row is still used for the **default** email language, so a customised subject keeps going out; saving or resetting that language in the editor retires it | — |
+| HTML emails were a few unstyled paragraphs | A single-column, phone-friendly layout with inline styles only: shop name header, greeting, an items table with right-aligned amounts, a totals block (subtotal / discount / shipping / VAT / total in bold), a highlighted next-step and payment-details box, a "View your receipt" button, and a footer with the shop name, site link and "reply to this email". No images, no tracking, no external CSS | — |
+| — | The plain-text part of the commerce emails reads differently too: a greeting, "Order number:" and "Date:" lines, a totals block, and a footer. The sentences that were there are unchanged in English | — |
+| — | The editor can **preview** an email (formatted and plain text) against a sample order or a real order number, and **send a test** through the normal mail path (`POST /api/email-templates/test`, admin only, 10 per admin per hour) | — |
+
+The "paid after it was cancelled" alarm, the back-in-stock notice and the
+unpaid-order reminder are built in, in all three languages; the last two keep
+an editable subject. The password-reset, sign-in-link and newsletter emails
+gain Greek and German built-ins; the form-submission notice stays English-only
+(its `{{what}}` value is English), though a Greek version can be saved.
+
+**If you had customised a template before this release:** that wording is the
+stored template of your site's DEFAULT language (it was the only one), so it
+keeps going out while `email_locale` is unset or equal to it. If you choose a
+different email language, re-save the wording in that language in the editor.
+An old order-confirmation subject that used `{{order_lines}}` or
+`{{payment_instructions}}` (now blocks, which cannot go in a subject) is no
+longer used — the built-in subject goes out and a warning is logged; the editor
+shows the reason on the template.
+
+A template saved through `POST /api/settings/update` is now held to the same
+rules as the editor (required placeholders, no line break in the subject) and
+refused with a 400 otherwise; a stored one that fails them is never sent — the
+built-in wording goes out and a warning is logged.
+
+---
+
+## U-22 — staff passwords follow a password policy
+
+Nothing breaks on upgrade: **existing passwords keep working** and nobody is
+forced to change one. What changes is the NEXT password anyone sets.
+
+| Before | After | To keep the old behaviour |
+|---|---|---|
+| Any password of 8+ characters | 12+ characters, not a common password, not containing the account's email, not one of its last 5 | **Users → Password policy**: minimum 8, untick the rules, reuse 0 |
+| `POST /api/users/create`, `/api/users/update`, `/api/auth/reset` refused a short password with a field error | They refuse with **422** and `error.details.problems: [{ code, message }]`; codes include `reused` and `reuse_throttled` (more than 10 reuse checks on one account in 15 minutes, `PASSWORD_REUSE_CHECK_LIMIT`) | — |
+| — | `POST /api/users/update` answers **403** to a password change under a switched ("switch user") session, and **409** if the password changed while the request was being checked | — |
+| `npm run setup` / `npm run reset-password` accepted 8 characters | They apply the stored policy, and refuse when they cannot load it (run them inside the project, after `npm install`) | — |
+| — | `password_policy` cannot be written through `POST /api/settings/update`; use `PATCH /api/settings/password-policy` | — |
+
+Scripts or provisioning that create staff accounts over the API with short or
+predictable passwords will now get a 422. Use a longer passphrase.
+
+The bundled common-password list is an **interim 785-entry list**, not the
+plan's top-100k: the leading ≈700 entries of Mark Burnett's 10k-most-common
+list (as distributed in SecLists, MIT) plus ≈70 default-credential and
+shop-specific entries — see THIRD-PARTY-NOTICES.md. To ship a larger list,
+obtain it, check its licence, run
+`node scripts/gen-common-passwords.mjs <list.txt> --source "…"` and update
+THIRD-PARTY-NOTICES.md.
+
+**The two scripts need the project source.** `npm run setup` and
+`npm run reset-password` compile `src/lib/password-policy-node.ts` with esbuild
+(installed with astro). Run them inside the project after `npm install`. Run
+from a global `astrobaas` install outside a project, or from a tree without
+`src/`, they refuse ("Cannot apply the password policy") instead of setting a
+password unchecked.
+
+**Switched sessions cannot change passwords.** An admin acting as a colleague
+("switch user") gets 403 on a password change; switch back and set it as an
+admin.
+
+**Lowering "recent passwords that cannot be reused"** trims each account's
+stored history to the new size at its next password change; raising it again
+does not bring the dropped hashes back.
+
+---
+
 ## U-21 — SMTP: retries by default, a new EHLO name, Reply-To, one log line per message
 
 Nothing to do if you are happy with the defaults. What an existing install will

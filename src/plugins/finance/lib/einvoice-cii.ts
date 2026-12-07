@@ -54,6 +54,25 @@ function buyerEmail(doc: FinanceDocument): string | undefined {
   return doc.recipient.email?.trim() || undefined;
 }
 
+/**
+ * EN 16931 BR-CO-26: an e-invoice must identify the seller by a seller id
+ * (BT-29), a legal registration id (BT-30, the Handelsregister number) or a
+ * VAT id (BT-31). A tax number (Steuernummer, BT-32) alone does not count —
+ * and the VAT id is left out of an "outside the scope of VAT" invoice
+ * (BR-O-02). So a Kleinunternehmer or sole trader with only a Steuernummer
+ * cannot send a valid ZUGFeRD / XRechnung; KoSIT rejects it. (Kleinunternehmer
+ * are not obliged to ISSUE e-invoices, § 34a UStDV; a PDF is fine.)
+ */
+export function sellerIdentifiable(doc: Pick<FinanceDocument, 'seller' | 'totals'>): boolean {
+  const s = doc.seller;
+  if (!s) return false;
+  if (s.register_number) return true;
+  const outOfScope = (doc.totals?.groups ?? []).some((g) => g.category === 'O');
+  return !!s.vat_id && !outOfScope;
+}
+
+export const SELLER_ID_PROBLEM = 'An e-invoice must identify your company by its USt-IdNr. or its commercial register number (EN 16931 BR-CO-26) — a Steuernummer alone is not enough. Add one under Settings → Company, or send this document as a plain PDF.';
+
 export function preflight(doc: FinanceDocument, profile: CiiProfile): Preflight {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -67,6 +86,7 @@ export function preflight(doc: FinanceDocument, profile: CiiProfile): Preflight 
   if (!s.name) errors.push('Company name is missing (Settings → Company).');
   if (!s.street || !s.zip || !s.city) errors.push('Company address is incomplete (Settings → Company).');
   if (!s.vat_id && !s.tax_number) errors.push('Company needs a VAT id or a tax number (Settings → Company).');
+  else if (!sellerIdentifiable(doc)) errors.push(SELLER_ID_PROBLEM);
   if (!doc.recipient.name) errors.push('Recipient name is missing.');
   if (!doc.recipient.country) errors.push('Recipient country is missing.');
   if (doc.totals.lines.length === 0) errors.push('The document has no billable lines.');

@@ -20,7 +20,7 @@ serves files — Netlify, Cloudflare Pages, S3, nginx — separately from the CM
 
 ## Quick start
 
-You need Node 22.12+ and a running AstroBaaS with the shop switched on
+You need Node 22.23.4+ and a running AstroBaaS with the shop switched on
 (**Settings → Shop**) and at least one product.
 
 ```bash

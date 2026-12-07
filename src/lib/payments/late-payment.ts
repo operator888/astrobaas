@@ -18,7 +18,9 @@
  * The builder is pure; `notifyNeedsRefund` is the thin wiring.
  */
 import type { Order } from '../../core/models';
-import { formatMoney, parseRecipients, SALE_NOTIFY_KEYS } from '../commerce/sale-notify';
+import { parseRecipients, SALE_NOTIFY_KEYS } from '../commerce/sale-notify';
+import { emailStrings } from '../commerce/email-strings';
+import { emailMoney, resolveEmailLocale } from '../email-locale';
 
 /** Strip CR/LF from anything that lands in a header. */
 const headerSafe = (v: string) => v.replace(/[\r\n]+/g, ' ').trim();
@@ -31,20 +33,20 @@ export function needsRefundRecipients(settings: Record<string, unknown>): string
 
 export function buildNeedsRefundNotice(
   order: Pick<Order, 'id' | 'number' | 'total_cents' | 'currency' | 'payment_provider'>,
-  opts: { siteTitle?: string; adminUrl?: string } = {},
+  opts: { siteTitle?: string; adminUrl?: string; locale?: string } = {},
 ): { subject: string; text: string } {
-  const shop = headerSafe(opts.siteTitle?.trim() || 'Your shop');
+  // Built in, in every bundled language, and deliberately NOT an editable
+  // template: it is a staff-only alarm about money that has to go back, and an
+  // editable version is one where the refund instruction can be deleted.
+  const S = emailStrings(opts.locale || 'en');
+  const shop = headerSafe(opts.siteTitle?.trim() || S.fallbackOwnerShop);
   const number = headerSafe(String(order.number ?? order.id));
-  const amount = formatMoney(order.total_cents ?? 0, order.currency ?? 'EUR');
-  const lines = [
-    `Order ${number} was PAID (${amount}${order.payment_provider ? ` via ${order.payment_provider}` : ''}) after it had been cancelled,`,
-    'and its items have since been sold, so it could not be reopened.',
-    '',
-    'Nothing will be shipped for it. Refund the payment, or restock the items and reopen the order.',
-  ];
+  const amount = emailMoney(order.total_cents ?? 0, order.currency ?? 'EUR', opts.locale || 'en');
+  const provider = headerSafe(String(order.payment_provider ?? ''));
+  const lines = [S.refundLead(number, amount, provider), S.refundWhy, '', S.refundAction];
   if (opts.adminUrl) lines.push('', opts.adminUrl);
   return {
-    subject: `${shop} — action needed: order ${number} was paid after it was cancelled`,
+    subject: headerSafe(S.refundSubject(shop, number)),
     text: lines.join('\n'),
   };
 }
@@ -65,6 +67,7 @@ export async function notifyNeedsRefund(order: Order): Promise<void> {
     const notice = buildNeedsRefundNotice(order, {
       siteTitle: typeof settings.site_title === 'string' ? settings.site_title : undefined,
       adminUrl: base ? `${base}/admin/orders?order=${encodeURIComponent(order.id)}` : undefined,
+      locale: resolveEmailLocale(settings),
     });
     for (const to of recipients) {
       await sendEmail({ to, ...notice }).catch((err) => {

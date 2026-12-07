@@ -5,6 +5,8 @@ import { toPublicUser } from '../../lib/auth';
 import { emailChannelActive } from '../../lib/email';
 import { settingBool, settingsMap } from '../../lib/settings-map';
 import { AUTHOR_ARCHIVES_SETTING } from '../../lib/archive-view';
+import { loadPasswordPolicy } from '../../lib/password-change';
+import PasswordMeter from '../../components/PasswordMeter.astro';
 
 const session = Astro.locals.user;
 if (!session) {
@@ -28,6 +30,9 @@ const archivesOn = settingBool(
 // 2FA enrollment is gated on a working email channel (lockout recovery runs
 // through email); the API refuses without it, so the button explains instead.
 const emailReady = emailChannelActive();
+// The password policy's minimum, for the hint and the client-side pre-check.
+// The server enforces the whole policy on save; this only words the form.
+const passwordPolicy = await loadPasswordPolicy();
 ---
 
 <AdminLayout title={t('admin.profile.pageTitle')}>
@@ -87,7 +92,7 @@ const emailReady = emailChannelActive();
     </form>
 
     <!-- Password -->
-    <form id="password-form" class="bg-white border border-gray-200 rounded-lg p-6 space-y-4">
+    <form id="password-form" class="bg-white border border-gray-200 rounded-lg p-6 space-y-4" data-min-length={passwordPolicy.min_length}>
       <h2 class="text-lg font-semibold text-gray-900">{t('admin.profile.passwordHeading')}</h2>
       <div>
         <label class="block text-sm font-medium text-gray-700 mb-1" for="new-password">{t('admin.profile.newPassword')}</label>
@@ -95,11 +100,13 @@ const emailReady = emailChannelActive();
           id="new-password"
           type="password"
           autocomplete="new-password"
-          minlength="8"
+          minlength={passwordPolicy.min_length}
           required
+          aria-describedby="password-hint password-meter"
           class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
         />
-        <p class="text-xs text-gray-500 mt-1">{t('admin.profile.passwordHint')}</p>
+        <p id="password-hint" class="text-xs text-gray-500 mt-1">{t('admin.profile.passwordHint', { min: passwordPolicy.min_length })}</p>
+        <PasswordMeter id="password-meter" />
       </div>
       <div>
         <label class="block text-sm font-medium text-gray-700 mb-1" for="confirm-password">{t('admin.profile.confirmPassword')}</label>
@@ -107,7 +114,7 @@ const emailReady = emailChannelActive();
           id="confirm-password"
           type="password"
           autocomplete="new-password"
-          minlength="8"
+          minlength={passwordPolicy.min_length}
           required
           class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
         />
@@ -218,6 +225,7 @@ const emailReady = emailChannelActive();
   // @ts-nocheck
   import { api } from '../../lib/apiClient';
   import { flash as sharedFlash } from '../../lib/admin-ui';
+  import { attachPasswordMeter } from '../../lib/password-meter';
 
   const notice = document.getElementById('profile-notice');
   function flash(msg, kind = 'success') {
@@ -244,12 +252,23 @@ const emailReady = emailChannelActive();
     flash(window.t('admin.profile.profileUpdated'));
   });
 
+  // Live feedback against the policy (the server checks again on save).
+  attachPasswordMeter(
+    document.getElementById('new-password'),
+    document.getElementById('password-meter'),
+    async (password) => {
+      const res = await api.post('/api/users/password-check', { password });
+      return res.ok ? res.data : null;
+    },
+  );
+
   document.getElementById('password-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const id = document.getElementById('user-id').value;
     const p1 = document.getElementById('new-password').value;
     const p2 = document.getElementById('confirm-password').value;
-    if (p1.length < 8) return flash(window.t('admin.profile.passwordTooShort'), 'error');
+    const min = Number(document.getElementById('password-form').dataset.minLength) || 12;
+    if ([...p1].length < min) return flash(window.t('admin.profile.passwordTooShort', { min }), 'error');
     if (p1 !== p2) return flash(window.t('admin.profile.passwordMismatch'), 'error');
     const res = await api.post('/api/users/update', { id, password: p1 });
     if (!res.ok) {

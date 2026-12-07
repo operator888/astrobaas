@@ -190,12 +190,15 @@ async function collectUploads(): Promise<{ uploads: { path: string; base64: stri
 /**
  * Private archives that belong in a backup: the bookkeeping archive under
  * `<private uploads>/finance/` — archived invoice PDFs, e-invoice XML and the
- * receipts behind every expense. GoBD requires them for eight to ten years
- * and, unlike a thumbnail, a receipt cannot be regenerated. Only that subtree
- * goes in: the rest of the private directory holds working files (exports in
- * flight) that a restore should not resurrect.
+ * receipts behind every expense — and core's issued invoice and credit-memo
+ * PDFs under `<private uploads>/invoices/` (invoice-document.ts). Tax law
+ * keeps them for eight to ten years and, unlike a thumbnail, an issued
+ * document must not be regenerated. Only these subtrees go in: the rest of the
+ * private directory holds working files (exports in flight) that a restore
+ * should not resurrect. The restore (api/backup/import.ts) accepts exactly
+ * this list.
  */
-const PRIVATE_BACKUP_SUBDIRS = ['finance'];
+export const PRIVATE_BACKUP_SUBDIRS = ['finance', 'invoices'] as const;
 
 async function collectPrivateArchive(): Promise<{ files: { path: string; base64: string }[]; overBudget: boolean }> {
   const root = getPrivateUploadsDir();

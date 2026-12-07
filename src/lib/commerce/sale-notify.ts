@@ -35,6 +35,11 @@ import { formatMoney as sharedFormatMoney } from '../money-format';
 import { defaultLocale } from '../i18n';
 import { escapeHtml as esc } from '../escape-html';
 import { settingBool } from '../settings-map';
+import { emailStrings } from './email-strings';
+import { emailMoney, emailDate, resolveEmailLocale } from '../email-locale';
+import { storedTemplateValue } from '../email-templates';
+import { emailLayoutHtml, emailFooterText, factsTableHtml, buttonHtml, noticeBoxHtml } from '../email-layout';
+import { customerName, orderLinesBlock, safeRender, shopTimeZone } from './order-confirmation';
 
 /**
  * Money for a human to read.
@@ -45,11 +50,11 @@ import { settingBool } from '../settings-map';
  * shared module was written, the screens were converted, and this one was not —
  * which left the divergence its own docblock claims to have ended.
  *
- * Kept as a named export with the same signature because the order confirmation
- * imports it from here and the tests call it directly; the body is now one line
- * of delegation. Emails are addressed to the shop's own default locale — there
- * is no reader locale on the checkout path, and picking the shop's is at least
- * a decision rather than a hardcode.
+ * Kept as a named export with the same signature because the tests call it
+ * directly; the body is one line of delegation, in the site's default locale.
+ * The emails themselves no longer use it: they format in the EMAIL language
+ * (`emailMoney` in lib/email-locale.ts), which a shop sets without touching
+ * its URL structure.
  *
  * The shared module also handles zero-decimal currencies, which this did not:
  * a JPY total was quietly divided by 100.
@@ -158,13 +163,24 @@ function headerSafe(value: string): string {
   return value.replace(/[\r\n]+/g, ' ').trim();
 }
 
-const PAYMENT_STATE: Record<string, string> = {
-  paid: 'PAID',
-  pending: 'awaiting confirmation',
-  unpaid: 'NOT YET PAID',
-  failed: 'payment failed',
-  refunded: 'refunded',
-};
+/** The payment state as an owner reads it, in the email's language. */
+export function paymentStateLabel(status: unknown, locale = 'en'): string {
+  const states = emailStrings(locale).paymentState as Record<string, string>;
+  const key = String(status ?? 'unpaid');
+  return states[key] ?? key;
+}
+
+export interface SaleNotificationOptions {
+  siteTitle?: string;
+  adminUrl?: string;
+  /** The email language (lib/email-locale.ts). Default English. */
+  locale?: string;
+  /** The stored `sale_notify` template for that language. Absent = built-in. */
+  template?: unknown;
+  /** The shop's IANA timezone, for "placed". Default UTC. */
+  timeZone?: string;
+  warn?: (message: string) => void;
+}
 
 /**
  * Build the message.
@@ -174,69 +190,71 @@ const PAYMENT_STATE: Record<string, string> = {
  * is what a shop owner reads on a phone notification without opening anything:
  * a sale that is already paid and one that is waiting for a bank transfer need
  * different reactions.
+ *
+ * The prose is a template (`sale_notify`, per language); the summary, the item
+ * lines, the admin link and the not-paid warning are blocks rendered here.
  */
 export function buildSaleNotification(
   order: Order,
-  opts: { siteTitle?: string; adminUrl?: string } = {},
+  opts: SaleNotificationOptions = {},
 ): SaleNotification {
-  const shop = headerSafe(opts.siteTitle?.trim() || 'Your shop');
-  const total = formatMoney(order.total_cents ?? 0, order.currency ?? 'EUR');
-  const state = PAYMENT_STATE[order.payment_status ?? 'unpaid'] ?? String(order.payment_status);
+  const locale = opts.locale || 'en';
+  const S = emailStrings(locale);
+  const shop = headerSafe(opts.siteTitle?.trim() || S.fallbackOwnerShop);
+  const total = emailMoney(order.total_cents ?? 0, order.currency ?? 'EUR', locale);
+  const state = paymentStateLabel(order.payment_status, locale);
   const number = headerSafe(String(order.number ?? '—'));
+  const method = headerSafe(String(order.payment_method ?? 'unknown'));
+  const email = String(order.email ?? '—');
+  const placed = emailDate(order.created_at, locale, { timeZone: opts.timeZone, withTime: true }) || '—';
 
-  const items = Array.isArray(order.items) ? order.items : [];
-  const lines = items.map((i) => {
-    const qty = Number((i as { qty?: unknown }).qty ?? 1);
-    const name = String((i as { name?: unknown }).name ?? 'item');
-    return { qty, name };
-  });
+  const facts = [
+    { label: S.total, value: total },
+    { label: S.ownerPayment, value: `${method} — ${state}` },
+    { label: S.ownerCustomer, value: [customerName(order), email].filter(Boolean).join(' · ') },
+    { label: S.ownerPlaced, value: placed },
+  ];
+  const width = Math.max(...facts.map((f) => f.label.length)) + 2;
 
-  const method = String(order.payment_method ?? 'unknown');
-  const subject = headerSafe(`${shop}: new order ${number} — ${total} (${state})`);
+  const lines = orderLinesBlock(order, locale);
+  // The one line that turns a notification into an action, and the reason
+  // manual methods exist at all: nobody has confirmed this money arrived.
+  const unpaid = order.payment_status !== 'paid';
 
-  const text = [
-    `New order ${number}`,
-    '',
-    `Total:    ${total}`,
-    `Payment:  ${method} — ${state}`,
-    `Customer: ${order.email ?? '—'}`,
-    `Placed:   ${order.created_at ?? '—'}`,
-    '',
-    'Items:',
-    ...(lines.length ? lines.map((l) => `  ${l.qty} × ${l.name}`) : ['  (none recorded)']),
-    ...(opts.adminUrl ? ['', `Open it: ${opts.adminUrl}`] : []),
-    '',
-    // The one line that turns a notification into an action, and the reason
-    // manual methods exist at all: nobody has confirmed this money arrived.
-    ...(order.payment_status === 'paid'
-      ? []
-      : ['This order is not marked paid. Confirm the payment before you ship it.']),
-  ].join('\n');
+  const text: Record<string, string> = {
+    order_summary: facts.map((f) => `${`${f.label}:`.padEnd(width)}${f.value}`).join('\n'),
+    order_lines: lines.text || `  ${S.ownerNoItems}`,
+    admin_link: opts.adminUrl ? `${S.ownerOpenText}: ${opts.adminUrl}` : '',
+    payment_warning: unpaid ? `${S.ownerNotPaidLead} ${S.ownerNotPaidRest}` : '',
+  };
+  const html: Record<string, string> = {
+    order_summary: factsTableHtml(facts),
+    order_lines: lines.html || `<p style="margin:0 0 16px">${esc(S.ownerNoItems)}</p>`,
+    admin_link: opts.adminUrl ? buttonHtml(opts.adminUrl, S.ownerOpenButton) : '',
+    payment_warning: unpaid
+      ? noticeBoxHtml(`<strong>${esc(S.ownerNotPaidLead)}</strong> ${esc(S.ownerNotPaidRest)}`, 'warn')
+      : '',
+  };
 
-  const html = [
-    `<h2 style="margin:0 0 12px">New order ${esc(number)}</h2>`,
-    '<table cellpadding="4" style="border-collapse:collapse;font-family:system-ui,sans-serif">',
-    `<tr><td><strong>Total</strong></td><td>${esc(total)}</td></tr>`,
-    `<tr><td><strong>Payment</strong></td><td>${esc(method)} — ${esc(state)}</td></tr>`,
-    `<tr><td><strong>Customer</strong></td><td>${esc(order.email ?? '—')}</td></tr>`,
-    `<tr><td><strong>Placed</strong></td><td>${esc(order.created_at ?? '—')}</td></tr>`,
-    '</table>',
-    '<h3 style="margin:16px 0 4px">Items</h3>',
-    '<ul style="margin:0;padding-left:20px">',
-    ...(lines.length
-      ? lines.map((l) => `<li>${esc(l.qty)} × ${esc(l.name)}</li>`)
-      : ['<li>(none recorded)</li>']),
-    '</ul>',
-    ...(opts.adminUrl
-      ? [`<p><a href="${esc(opts.adminUrl)}">Open this order in the admin</a></p>`]
-      : []),
-    ...(order.payment_status === 'paid'
-      ? []
-      : ['<p style="color:#b91c1c"><strong>This order is not marked paid.</strong> '
-        + 'Confirm the payment before you ship it.</p>']),
-  ].join('');
+  const rendered = safeRender('sale_notify', {
+    site_title: shop,
+    order_number: number,
+    order_total: total,
+    payment_state: state,
+    payment_method: method,
+    customer_email: email,
+    customer_name: customerName(order),
+    order_date: placed,
+    ...text,
+  }, opts.template, { locale, htmlBlocks: html, warn: opts.warn });
 
-  return { subject, text, html };
+  return {
+    subject: headerSafe(rendered.subject),
+    text: `${rendered.text}\n\n${emailFooterText({ shop })}`,
+    // Staff mail: no "reply to this email" — the owner would be replying to
+    // their own shop.
+    html: emailLayoutHtml({ lang: rendered.locale, shop, bodyHtml: rendered.html ?? '' }),
+  };
 }
 
 /* ------------------------------------------------------------------ *
@@ -267,12 +285,10 @@ export async function notifyNewSale(
   const log = deps.log ?? ((m: string, e?: unknown) => console.error(`[sale-notify] ${m}`, e ?? ''));
 
   let settings: SaleNotifySettings;
-  let siteTitle: string | undefined;
+  let map: Record<string, unknown>;
   try {
-    const map = await deps.readSettings();
+    map = await deps.readSettings();
     settings = resolveSaleNotifySettings(map);
-    const t = map.site_title;
-    siteTitle = typeof t === 'string' ? t : undefined;
   } catch (err) {
     log('could not read settings; no notification sent', err);
     return { sent: 0, skipped: 'settings-unreadable' };
@@ -280,11 +296,25 @@ export async function notifyNewSale(
 
   if (!settings.enabled) return { sent: 0, skipped: 'disabled' };
 
+  const t = map.site_title;
+  const siteTitle = typeof t === 'string' ? t : undefined;
   const base = (deps.siteUrl ?? '').replace(/\/+$/, '');
-  const message = buildSaleNotification(order, {
-    siteTitle,
-    adminUrl: base && order.id ? `${base}/admin/orders?order=${encodeURIComponent(order.id)}` : undefined,
-  });
+  let message: SaleNotification;
+  try {
+    // The owner reads the shop's email language too: it is one setting for
+    // every transactional email, staff and customer alike.
+    const locale = resolveEmailLocale(map);
+    message = buildSaleNotification(order, {
+      siteTitle,
+      adminUrl: base && order.id ? `${base}/admin/orders?order=${encodeURIComponent(order.id)}` : undefined,
+      locale,
+      template: storedTemplateValue('sale_notify', locale, map),
+      timeZone: shopTimeZone(map),
+    });
+  } catch (err) {
+    log('could not build the notification; none sent', err);
+    return { sent: 0, skipped: 'build-failed' };
+  }
 
   let sent = 0;
   for (const to of settings.recipients) {

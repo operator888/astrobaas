@@ -17,7 +17,7 @@ export const profile = {
 
   'admin.profile.passwordHeading': 'Αλλαγή κωδικού',
   'admin.profile.newPassword': 'Νέος κωδικός',
-  'admin.profile.passwordHint': 'Τουλάχιστον 8 χαρακτήρες.',
+  'admin.profile.passwordHint': 'Τουλάχιστον {min} χαρακτήρες. Προτιμήστε μια μεγάλη φράση· οι συνηθισμένοι κωδικοί, η διεύθυνση email σας και οι πρόσφατοι κωδικοί σας απορρίπτονται.',
   'admin.profile.confirmPassword': 'Επιβεβαίωση κωδικού',
   'admin.profile.updatePassword': 'Ενημέρωση κωδικού',
 
@@ -43,7 +43,7 @@ export const profile = {
   // Browser-side (window.t): no plural support, so nothing here takes a count.
   'admin.profile.saveFailed': 'Η αποθήκευση απέτυχε: {error}',
   'admin.profile.profileUpdated': 'Το προφίλ ενημερώθηκε.',
-  'admin.profile.passwordTooShort': 'Ο κωδικός πρέπει να έχει τουλάχιστον 8 χαρακτήρες.',
+  'admin.profile.passwordTooShort': 'Ο κωδικός πρέπει να έχει τουλάχιστον {min} χαρακτήρες.',
   'admin.profile.passwordMismatch': 'Οι κωδικοί δεν ταιριάζουν.',
   'admin.profile.passwordChangeFailed': 'Η αλλαγή κωδικού απέτυχε: {error}',
   'admin.profile.passwordUpdated': 'Ο κωδικός ενημερώθηκε.',

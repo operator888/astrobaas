@@ -163,8 +163,6 @@ export const orders = {
   'admin.orders.downloadsReset': 'Μηδενισμός μετρητή',
   'admin.orders.downloadsGrant': 'Χορήγηση λήψεων',
   'admin.orders.downloadsNone': 'Δεν έχουν χορηγηθεί λήψεις ακόμη. Χορηγούνται όταν η παραγγελία είναι σε επεξεργασία ή ολοκληρωμένη.',
-  'admin.orders.downloadsLogEmpty': 'Δεν έχει γίνει λήψη ακόμη.',
-  'admin.orders.downloadsLogTitle': 'Ιστορικό λήψεων',
   'admin.orders.downloadsRevokeConfirm': 'Να ανακληθεί η πρόσβαση του πελάτη σε αυτά τα αρχεία;',
   'admin.orders.downloadsResetConfirm': 'Να μηδενιστεί ο μετρητής λήψεων;',
   'admin.orders.downloadsFailed': 'Δεν ήταν δυνατή η ενημέρωση των λήψεων.',

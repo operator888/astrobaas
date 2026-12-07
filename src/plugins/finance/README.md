@@ -18,15 +18,16 @@ Activate it under **Admin → Plugins → ECWS Billing**. The app lives at
 | Quotes | Optional and alternative lines (priced, not in the total). The customer accepts or declines online in the portal and picks optional items; an order confirmation (Auftragsbestätigung) PDF is issued from the accepted scope. |
 | Projects | Down-payment invoices (Abschlagsrechnung, TypeCode 326) and a final invoice (Schlussrechnung) that deducts them — XML `TotalPrepaidAmount`, VAT return, ZM, P&L and DATEV count the work once. |
 | Skonto | Default per company or contact, overridable per invoice; printed, and in XRechnung as the structured `#SKONTO#` line. A bank payment of the Skonto amount in time settles the invoice; the discount reduces revenue and VAT (§ 17 UStG) and books to *Gewährte Skonti* (8736/8731 · 4736/4731). Small rests can be written off ("Differenz ausbuchen"). |
-| Numbers | Per type, with `{YYYY} {YY} {MM} {SEQ:n}` patterns, reset yearly / monthly / never. Assigned under a lock; every issued number is recorded and never reused. |
+| Numbers | Per type, with `{YYYY} {YY} {MM} {SEQ:n}` patterns, reset yearly / monthly / never. Every issued number is recorded and never reused, and is CLAIMED on the shared database (an atomic counter), so several app processes on one database never issue the same number. Imported numbers on the same pattern are skipped. |
 | Tax | Domestic 19 / 7 / 0 %, Kleinunternehmer (§ 19), EU reverse charge (§ 3a / § 13b), intra-Community supply, third-country services, export. Suggested from the customer's country and VAT id; legal notes printed automatically. EN 16931 rounding (VAT per rate group). Net or gross prices. |
 | E-invoicing | **Out:** ZUGFeRD / Factur-X EN 16931 as PDF/A-3b with embedded `factur-x.xml`, or XRechnung 3.0 (CII) with the Leitweg-ID. **In:** upload an XRechnung/ZUGFeRD/UBL file and it becomes a complete expense. |
-| PDF | DIN 5008 layout with window-envelope address, mandatory footer (§ 14 UStG, § 35a GmbHG), logo, accent colour, German/English, Greek-safe font, pagination. |
+| PDF | DIN 5008 layout with window-envelope address, mandatory footer (§ 14 UStG, § 35a GmbHG), logo, accent colour, Greek-safe font, pagination. |
+| Languages | One document language per company (Settings → Dokumentsprache, German or English). It decides the PDF, the default texts (intro, closing, email, dunning letters — a text you edited is used as you wrote it), the email and the customer portal. The admin screens are German only. |
 | Sending | Email with the PDF (and XML) attached, plus a link to the customer portal (`/api/plugin/finance/public/<id>/<token>/view`): document at a glance, PDF/XML download, payment details with GiroCode and PayPal.Me, quote acceptance. Script-free, own CSP, no-index. |
 | Payments | Manual, from bank import, from integrations; partial payments; status open → partially paid → paid. |
 | Dunning | Suggestions by days overdue, three levels with fees and optional § 288 BGB interest, archived PDF, optional email. |
 | Recurring | Monthly / quarterly / yearly templates with billing periods, catch-up, auto-finalize and auto-send — run by the scheduler. Idempotent per period; a failed finalize is resumed. Standing expenses (Dauerbelege: rent, servers) are booked by the same run. |
-| Expenses | Receipts (PDF/photo/e-invoice) archived; categories mapped to SKR03/SKR04; reverse-charge purchases (Google, Meta, AWS…). |
+| Expenses | Receipts (PDF/photo/e-invoice) archived; a receipt can be attached later to an expense that has none ("Beleg nachreichen", write-once); categories mapped to SKR03/SKR04; reverse-charge purchases (Google, Meta, AWS…) at the German rate you owe. |
 | Bank | Import camt.053, MT940 or CSV from any German bank; re-import is harmless; payments auto-matched when the invoice number is in the purpose; suggestions otherwise; bank fees bookable without a receipt. |
 | Reports | UStVA Kennzahlen (Soll or Ist), Zusammenfassende Meldung (with CSV), profit & loss by category, open items with ageing, dashboard. |
 | Steuerberater | DATEV EXTF Buchungsstapel (v700/13, 125 columns, CP1252) and a ZIP package with the DATEV file, every archived invoice and receipt, a document list and a list of missing receipts. |
@@ -124,8 +125,52 @@ status, items), never the inbox state, the note or the quote made here.
 `GET /requests?state=open|new|in_progress|quoted|done|dismissed|all&q=`,
 `PUT /requests/:id {state, note}`, `POST /requests/:id/quote`.
 
-**AstroBaaS shop** — Settings → "Shop-Bestellungen automatisch abrechnen":
-a completed order becomes a finalized, paid invoice.
+**AstroBaaS shop** — Settings → "Shop-Bestellungen automatisch abrechnen". With
+it on, the module is core's **invoice issuer** `finance`
+(`PLUGIN_HOOKS.INVOICE_ISSUERS`, see `lib/issuer.ts`):
+
+- When core finalises an order's invoice record (on payment by default —
+  Admin → Settings → Invoices, `invoice_record_on`), core claims the record and
+  calls the module once. The module makes the invoice — finalized, and paid
+  when the order is — and answers with its GoBD number, its archived PDF
+  (`pdf.private_ref`, relative to the private uploads directory) and its id.
+  The record carries that number; there is no second invoice and no second
+  number.
+- **Until core serves an issuer's PDF** (the core invoicing work that adds
+  `pdf` / `number_source` to the issuer answer), core keeps only the number and
+  renders its own record PDF with it. Then the archived finance PDF is the
+  invoice, and the core record PDF is a second rendering carrying the same
+  number. Do not send the core record PDF as the invoice before that change is
+  in; send the finance one (Admin → Billing, or its portal link).
+- The order's SALE is its first final invoice record (a draft that was
+  cancelled never was one). A later final record is a staff correction after
+  "credit in full": it is invoiced again with its own number, and paid with
+  what the correction's credit note gave back (Verrechnung) — never booked as
+  money received twice.
+- Idempotent on the order: a retried payment webhook, the background retry,
+  "Issue again" — each finds the invoice the first call made
+  (`refs`: `shop:<order id>`).
+- A refund (a credit-memo record) becomes a credit note against that invoice,
+  with the refund booked as its payment.
+- An order with no record (records "by hand only") is still invoiced when it is
+  completed, under the same ref; a record made for it later is LINKED to that
+  invoice, not issued again. Invoices from before this version are linked the
+  same way — nothing to migrate.
+- An order a record covers is never invoiced by the old path — also not when
+  that record was issued elsewhere (the shop's POS) or by another issuer.
+- With the switch off, the module is not an issuer at all (core keeps the
+  switch as the setting `finance_shop_invoicing`), so it never competes with
+  another issuer such as a myDATA pack.
+- A refusal is shown on the record; fix the cause and press "Issue again".
+  Nothing blocks the sale. The module refuses (it never assumes): an
+  incomplete company profile; a record without a per-line VAT breakdown; a line
+  marked tax-exempt; a line charged at 0 % with no reason on file (a
+  Kleinunternehmer's sales are always § 19); a refund against an invoice
+  already cancelled here (Storno).
+- An EU business buyer (reverse charge on the record) is invoiced as an
+  intra-Community supply of GOODS (Kz 41). A shop that sells services or
+  downloads to EU businesses needs § 3a / Kz 21 instead — see the Steuerberater
+  list below.
 
 **Webhooks out** (Admin → Webhooks): `invoice.finalized`, `invoice.paid`,
 `invoice.cancelled`, `invoice.dunned`, `credit_note.finalized`,
@@ -166,15 +211,57 @@ The integrity check is also available as `GET /api/plugin/finance/integrity` and
 
 ## Verified against
 
-- XML: `@attestwire/en16931` (XRechnung 3.0 + EN 16931 rules, BR-DE-*) and the
-  `factur-x` Python library (CEN XSD + EN 16931 schematron) — invoice, credit
-  note, gross prices, discounts, Kleinunternehmer, reverse charge,
-  intra-Community supply, export, third-country; and (October 2026) Skonto,
-  down-payment (326) and final invoices with prepaid amounts, negative-quantity
-  deductions.
-- PDF: XML extraction with `factur-x`; PDF/A-3b conformance should be
-  confirmed once with veraPDF on the production server.
-- DATEV: `@seamless-engineering/datev-extf` validator — 0 findings, SKR03 and SKR04.
+Repeatable, in the test suite (`node tests/finance-validators.test.mjs`, part of
+`npm run test:unit`; both validators are dev-only, zero-dependency JavaScript):
+
+- XML: `@attestwire/en16931` 0.14.1 (EN 16931 core + XRechnung 3.0 CIUS, BR-DE-*,
+  code lists) on documents the module itself made — the XRechnung XML, and the
+  XML pulled out of the archived ZUGFeRD PDF: domestic 19 % + 7 %, XRechnung
+  with Leitweg-ID, line discount + Skonto, EU reverse charge, intra-Community
+  supply, third-country service, gross prices, down-payment (326) and final
+  invoice with prepaid amount, a shop sale and a shop refund credit note (the
+  issuer path), a Storno credit note, Kleinunternehmer. 0 errors, 0 warnings
+  (October 2026). It found one real defect, now fixed: a seller with only a
+  Steuernummer made a ZUGFeRD that fails BR-CO-26; such documents are now
+  issued as plain PDFs.
+- DATEV: `@seamless-engineering/datev-extf` 0.1.0 on the module's own EXTF
+  export (route `/export/datev`), SKR03 and SKR04, with revenue, payment,
+  expense and reverse-charge bookings — 0 findings.
+
+Not verified here:
+
+- **PDF/A-3b** conformance of the PDF container. It needs veraPDF (Java), which
+  does not run in this test suite. Run it once on the production server against
+  an archived invoice, and do not claim conformance before it passes:
+
+  ```sh
+  # veraPDF CLI (https://verapdf.org/software/, Java 11+)
+  verapdf --flavour 3b --format text "$PRIVATE_UPLOADS_DIR"/finance/2026/fa_*.pdf
+  ```
+
+  Every file must report `PASS`. (The archived PDFs are the files under
+  `<private uploads>/finance/<year>/`; `GET /api/plugin/finance/documents/<id>/pdf`
+  serves the same bytes.)
+- Earlier, out of band: the `factur-x` Python library (CEN XSD + EN 16931
+  schematron) on the same document kinds.
+
+## Known limits
+
+- Intra-Community **acquisitions** of goods (supplier invoices with category
+  K) are not declared in the UStVA (Kz 89/93 and 61). An imported e-invoice of
+  that kind is flagged on the expense; book it with the Steuerberater.
+- One document language per company; contacts have no language of their own.
+- Document numbers and customer/supplier numbers are claimed atomically
+  across processes; other bookkeeping writes (a payment on one invoice from two
+  replicas at the same instant, attaching a receipt twice at once) are
+  serialised per process only. One app process is the supported setup for this
+  module.
+- The admin screens are German only (documents, emails and the portal follow
+  the document language).
+- No admin screen yet for: manual bank lines (`POST /bank/accounts/:id/transactions`),
+  reading the change log (`GET /log`; the verify button checks the current year),
+  the Lexware import's options, and a recurring template's title/intro/closing/price
+  mode (all available through the API).
 
 ## Things to confirm with the Steuerberater
 
@@ -184,4 +271,25 @@ The integrity check is also available as `GET /api/plugin/finance/integrity` and
 - The UStVA Kennzahlen mapping against the current year's form.
 - Down-payment invoices are booked as revenue when issued; under balance-sheet
   accounting the Steuerberater may prefer *erhaltene Anzahlungen* (1718 / 3272).
-- Skonto accounts (`rev:discount:19`, `rev:discount:7`, `rev:discount:0`).
+- Skonto accounts (`rev:discount:19`, `rev:discount:7`, `rev:discount:0`) — and
+  whether Skonto on intra-Community / reverse-charge sales should go to the
+  dedicated tax-free Skonto accounts instead.
+- The BU key for a reverse-charge purchase at **7 %**: the export uses the 19 %
+  key (94) and warns on every such line.
+- Intra-Community acquisitions of goods (Kz 89/93, 61): accounts and BU keys,
+  before the module declares them.
+- Voided Lexware invoices: they are imported as cancelled but still counted;
+  whether Lexware also hands over a correction voucher for them decides whether
+  they should be.
+- When the shop's invoice is issued: on payment (core's default) or on shipping
+  (`invoice_record_on`).
+- Shop sales to EU businesses: intra-Community supply of goods (Kz 41, the
+  default) — or, for services and downloads, § 3a (Kz 21).
+
+## Owner decisions
+
+- An English admin UI. The README promised German/English; documents, emails
+  and the portal are now English when the document language is, the admin
+  screens are not.
+- Merge order with core invoicing: until core serves an issuer's PDF, the
+  shop's record PDF is a second rendering with the finance number (see above).

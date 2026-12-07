@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import { createPrompter } from './lib/prompt.mjs';
 import { requireJsonDb } from './lib/db-target.mjs';
+import { loadCliPasswordPolicy } from './lib/password-policy.mjs';
 
 // Honours DB_PATH, and REFUSES when the install is on libSQL or a
 // relational database — where there is no db.json and writing one would
@@ -36,6 +37,14 @@ async function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = (await pbkdf2(password, salt, 120_000, 32, 'sha256')).toString('hex');
   return { hash, salt };
+}
+
+/** The server's constant-time verify, over the derivation above. */
+async function verifyPassword(password, hash, salt) {
+  if (!password || !hash || !salt) return false;
+  const a = await pbkdf2(password, salt, 120_000, 32, 'sha256');
+  const b = Buffer.from(hash, 'hex');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 function generateId() {
@@ -71,9 +80,20 @@ async function loadDb() {
 async function main() {
   console.log('AstroBaaS admin setup\n(Note: password will be visible while typing.)\n');
   const email = (await prompt.require('Admin email [admin@local]: ', 'the admin email')).trim() || 'admin@local';
-  const password = (await prompt.require('Admin password (>=8 chars): ', 'the password')).trim();
-  if (password.length < 8) {
-    console.error('Password must be at least 8 characters.');
+  // The SAME password policy the web paths enforce. Loaded from the database
+  // this writes to, so an operator who tightened it is not bypassed here.
+  const db = await loadDb();
+  let pol;
+  try {
+    pol = await loadCliPasswordPolicy(db);
+  } catch (err) {
+    console.error(`Cannot apply the password policy: ${err.message}`);
+    process.exit(1);
+  }
+  const password = (await prompt.require(`Admin password (at least ${pol.policy.min_length} characters): `, 'the password')).trim();
+  const problems = pol.check(password, { email });
+  if (problems.length > 0) {
+    console.error(problems.map((p) => p.message).join('\n'));
     process.exit(1);
   }
   const confirm = (await prompt.require('Confirm password: ', 'the confirmation')).trim();
@@ -85,7 +105,6 @@ async function main() {
   const name = ((await prompt.ask('Display name [Admin]: ')) ?? '').trim() || 'Admin';
   prompt.close();
 
-  const db = await loadDb();
   db.users = db.users || [];
 
   const { hash, salt } = await hashPassword(password);
@@ -99,6 +118,18 @@ async function main() {
     db.users = db.users.filter((u) => u.email !== 'admin@local');
   }
 
+  // Overwriting an existing account: its reuse rule still holds, and the
+  // outgoing hash joins its history.
+  let history = [];
+  if (existing >= 0) {
+    const prior = db.users[existing];
+    if (await pol.M.isRecentlyUsed(password, pol.M.hashesToCompare(prior, pol.policy), verifyPassword)) {
+      console.error(pol.M.problemMessage('reused', pol.policy));
+      process.exit(1);
+    }
+    history = pol.M.nextPasswordHistory(prior, pol.policy);
+  }
+
   const record = {
     id: existing >= 0 ? db.users[existing].id : generateId(),
     name,
@@ -106,6 +137,8 @@ async function main() {
     role: 'admin',
     password_hash: hash,
     password_salt: salt,
+    password_changed_at: nowIso,
+    password_history: history,
     status: 'active',
     posts_count: existing >= 0 ? db.users[existing].posts_count ?? 0 : 0,
     created_at: existing >= 0 ? db.users[existing].created_at ?? nowIso : nowIso,

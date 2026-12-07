@@ -836,8 +836,49 @@ sells files. Code: `src/lib/commerce/download-entitlements.ts`.
 - **Not covered:** partial refunds do not revoke (revoke by hand); deleting a
   private file's bytes from disk breaks existing entitlements (`404
   downloads.file_missing`); no licence keys, DRM or streaming.
-- **GDPR.** Exported with the order. Erasure removes the IPs from the log and
-  revokes; counts and times stay.
+- **The download log.** Every attempt with a correctly signed link — served or
+  refused — is a row in its own collection (lowdb/libSQL `downloadLog`,
+  relational `download_log`; never a custom entity, never in the public change
+  feed): time, order, line, product, file NAME (never its location), outcome
+  (`success`, `expired`, `limit_reached`, `revoked`, `not_found`,
+  `not_available`, `file_missing`, `busy`), bytes sent (a streamed private
+  file's size — the response's Content-Length, not a confirmation that the
+  buyer received it all; absent for a redirect), and the address and User-Agent
+  as `requestClient(locals)` resolves them (UA capped at 512). A forged or
+  expired signature and a rate-limited request are not logged, and refusals are
+  capped at 20 rows per entitlement and outcome per minute (served downloads
+  are never capped). The order keeps only
+  the summary (`download_count`, `file_counts`, `last_download_at`); before
+  migration 18 it kept the newest 50 downloads on the entitlement, and the
+  migration moved those into the log.
+- **Retention.** `downloads_log_retention_days`, default **730** (30–3650):
+  the log is the evidence that a purchased file was delivered, and a buyer's
+  claim over digital content can be made for at least two years
+  (Directive (EU) 2019/770 Art. 11(2); § 327j BGB). It holds IP addresses, so
+  it is not kept longer by default. The scheduler purges older rows, at most
+  hourly. The order's counts are not touched.
+- **Staff.** Admin → Orders shows each order's history (loaded when opened)
+  and its **Extend** (more days from the later of now and the expiry, and/or
+  more downloads per file) and **Email download links** actions; **Downloads
+  report** (`/admin/orders/downloads`, `GET /api/orders/downloads`) filters by
+  date, product, customer (email or id), order and outcome, pages by cursor and
+  exports CSV (at most 50,000 rows, formula-defused). A customer with more than
+  500 orders with downloads is refused (400) rather than reported in part. **Email download links**
+  sends a fresh receipt link — never the counted links themselves — through the
+  configured transport, under the same 5-per-hour per-address budget; it needs
+  the public site URL and ignores `order_confirmation_enabled`, because a
+  person asked for it.
+- **File sizes.** `size_bytes` on each download: measured by the server for a
+  private file or own media under `/uploads/` (on every product save, and by
+  migration 18 for existing files and the copies frozen into entitlements);
+  for an https file, whatever was supplied (the core never fetches a remote
+  file to weigh it). Shown to the buyer and in the public catalogue; the
+  location stays hidden. A file replaced in place under the same `/uploads/`
+  path keeps its old size until the product is saved again.
+- **GDPR.** The subject export includes the download-log rows of the person's
+  orders. Erasure removes ip and ua from those rows (and from any legacy
+  on-order log) and keeps the rows and counts; an attempt on an erased order is
+  logged without ip/ua. Entitlements are revoked.
 
 ## Terms & Conditions at checkout
 
@@ -948,22 +989,70 @@ transmits to AADE. Record its document number against the order in
 If you later want automated transmission, do it through an accredited
 e-invoicing provider (πάροχος) rather than hand-rolling the AADE API.
 
-### Invoice and credit-memo records
+### Invoices and credit memos
 
-What core does keep is the **record** every issuer needs: per order a frozen
-invoice record (lines, VAT per rate including shipping, seller, buyer with
-`tax_id`, currency; `draft` → `final`, immutable once final), and per refund in
-the ledger a credit memo against it. A partial refund is credited across the
-record's lines in proportion, to the cent; the last refund credits exactly what
-is left, so a record and its memos net to what the customer kept.
+Per order a frozen **invoice** (lines, VAT per rate including shipping, seller,
+buyer with `tax_id`, currency; `draft` → `final`, immutable once final), and
+per refund in the ledger a **credit memo** against it. A partial refund is
+credited across the invoice's lines in proportion, to the cent; the last refund
+credits exactly what is left, so an invoice and its memos net to what the
+customer kept.
+
+**One document, one number.** An issuer plugin's number when one handles the
+document (`number_source: '<issuer id>'`); otherwise core's own **gapless**
+series (`number_source: 'core'`) — `invoice_number_pattern` /
+`credit_memo_number_pattern` (`{YYYY}`, `{SEQ}`, `{SEQ:5}`; `{YYYY}` and the yearly reset follow the
+shop's timezone, `shop_timezone`, as do the printed date and the due date), `invoice_number_reset`
+(`yearly` | `never`), `invoice_number_start` / `credit_memo_number_start`. The
+number is taken in the same atomic write that stores the document, on every
+driver, so a race costs no number and no number is printed twice. A cancelled
+invoice keeps its number. `invoice_numbering: 'off'` keeps the old behaviour
+(records, "not a tax document", no number) for a jurisdiction where only a
+licensed provider may number invoices — in Greece install the provider's issuer.
+
+- **Lifecycle** (`invoice_status`, derived): `draft` → `issued` → `paid`, or
+  `cancelled`; `failed` when its PDF could not be made. Paid automatically when
+  the order's payment arrives (or it is completed); by hand for a bank transfer
+  (`pay`). Due on finalisation + `invoice_due_days` (default 14).
+- **Partial invoicing:** several invoices per order, each billing some lines
+  and quantities (`create` with `lines: [{ line, qty }]`, `shipping`); the last
+  part of a line takes exactly what is left, so the invoices add up to the order.
+  A refund is credited across the final invoices, oldest first, one memo each.
+- **Cancelling** a final invoice issues a storno credit memo (memo series); the
+  invoice keeps its number and archived PDF, and its lines may be invoiced again.
+- **Archive:** a numbered document's PDF is rendered ONCE, written write-once to
+  `<private uploads>/invoices/<YYYY>/`, its SHA-256 on the record, and served from
+  there — a later template change never alters an issued document; a mismatch is
+  a 500, never a re-render. Included in the offsite backup. A failure is shown as
+  `failed` with its reason and retried only by a person (**Make the PDF again**).
+- **Template** (Settings → Invoices): logo from the media library
+  (`invoice_logo`), seller name/address/VAT ID (the trader settings), payment
+  terms (`invoice_payment_terms`), footer (`invoice_footer`). The language is the
+  shop's default (orders carry no locale today); Greek renders with the bundled
+  DejaVu font.
+- **Email:** staff send a document to the buyer with the PDF attached; with
+  `invoice_email_on_issue` (off by default) each invoice and memo is sent when
+  issued. Every send is recorded on the document (`sent`).
+- **Webhook `order.refund_issued`:** `{ order_id, refund_id, amount_minor,
+  memo_amount_minor, currency, memo_id, memo_number, memo_url }`, once per credit
+  memo that follows a refund (`amount_minor` is the refund's, `memo_amount_minor`
+  this memo's — they differ when one refund is split over several invoices).
+- **Admin:** each order's Invoices section; **Admin → Invoices** lists every
+  document with date range, status, type and number/order search, and exports
+  the filtered list as CSV (`GET /api/admin/invoices?status=&from=&to=&format=csv`
+  for tax reporting). Print view `/invoices/{id}/print`, `?format=thermal` for an
+  80 mm receipt printer.
 
 - Created by itself on payment (default; completion counts, for bank transfer
   and cash on delivery), on shipping, or only by hand — **Settings → Invoices**
   (`invoice_record_on`).
 - Issued by an **issuer plugin** (`INVOICE_ISSUERS`, see PLUGIN_DEVELOPMENT.md),
-  called once per record. Without one the PDF says it is not a tax document and
-  shows no invoice number; the optional internal reference
-  (`invoice_internal_reference_format`) is labelled as not an invoice number.
+  called once per record; its number and (optionally) its own PDF are the
+  document's. The old internal reference (`invoice_internal_reference_format`)
+  was folded into core numbering by migration 17, which keeps its sequence.
+  Every other shop that existed before migration 17 is upgraded with numbering
+  OFF; the operator turns it on in Settings → Invoices. Fresh installs number
+  by default.
 - An order with `external_receipt_no` gets its record marked `issued_externally`
   and is never sent to an issuer; staff can mark any record that way.
 - A correction is "credit in full" plus a new record, never an edit.
@@ -977,7 +1066,7 @@ is left, so a record and its memos net to what the customer kept.
   those paths return, so a slow issuer never holds up a webhook or a checkout.
 - An issuer may **decline** a record ("not mine"). That is not a failure: with
   a chosen issuer (`invoice_issuer`) the next active one is asked, and a record
-  every issuer declines is treated as with no issuer (internal reference).
+  every issuer declines is treated as with no issuer (core's number).
 - A failure the issuer marks **retryable**, a timeout, or a claim left by a
   crash is retried by the scheduler's sweep, by the same issuer and under the
   same key (`astrobaas:<record id>`), backing off from 2 minutes to 6 hours, 10
@@ -991,7 +1080,10 @@ is left, so a record and its memos net to what the customer kept.
   happens to it; create one by hand.
 
 Code: `src/lib/commerce/invoice-records.ts` (write path, issuers),
-`invoice-records-rules.ts` (the arithmetic), `invoice-pdf.ts` (the PDF).
+`invoice-records-rules.ts` (the arithmetic, partial invoicing, the lifecycle),
+`invoice-numbering.ts` (numbering and template settings), `invoice-document.ts`
+(render, archive, email), `invoice-list.ts` (the list and its CSV),
+`invoice-pdf.ts` (the PDF).
 
 ## Known limits (not yet solved)
 - **Multi-currency is presentation, not settlement.** The shop has a base

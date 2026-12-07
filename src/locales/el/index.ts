@@ -8,7 +8,9 @@ import { common } from './common';
 import { coupons } from './coupons';
 import { customers } from './customers';
 import { dashboard } from './dashboard';
+import { downloads } from './downloads';
 import { editor } from './editor';
+import { emailTemplates } from './emailTemplates';
 import { header } from './header';
 import { invoices } from './invoices';
 import { language } from './language';
@@ -38,7 +40,9 @@ export const el: Catalogue = {
   ...coupons,
   ...customers,
   ...dashboard,
+  ...downloads,
   ...editor,
+  ...emailTemplates,
   ...header,
   ...invoices,
   ...language,

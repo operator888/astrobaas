@@ -10,6 +10,8 @@ import { randomBytes } from 'node:crypto';
  */
 import crypto from 'node:crypto';
 import { hashPasswordSync, isProductionRuntime } from './auth';
+import { checkPasswordAgainstPolicy, DEFAULT_PASSWORD_POLICY } from './password-policy';
+import { isCommonPassword } from './common-passwords';
 import type { DatabaseSchema, Post, User } from '../core/models';
 
 const id = () => crypto.randomUUID();
@@ -63,10 +65,38 @@ export function seedAdminEmail(): string {
   return DEFAULT_ADMIN_EMAIL;
 }
 
+/**
+ * THE BOOTSTRAP ADMIN IS EXEMPT FROM THE PASSWORD POLICY — on purpose.
+ *
+ * It is created while an empty database is being opened, before any policy
+ * can have been stored, and refusing it would leave an install with no admin
+ * at all. Its three sources are: a random 24-character password in production
+ * (stronger than any policy), the documented development default `admin`
+ * (the dashboard already warns while it is in use, and smoke/e2e sign in with
+ * it), or the operator's own ADMIN_PASSWORD — which is checked against the
+ * DEFAULT policy here and WARNED about, not refused. The first change of it
+ * through the admin, the reset link or the shell is held to the full policy.
+ */
+function warnIfWeakBootstrapPassword(password: string): void {
+  const problems = checkPasswordAgainstPolicy(
+    password, DEFAULT_PASSWORD_POLICY, { email: seedAdminEmail() }, isCommonPassword,
+  );
+  if (problems.length > 0) {
+    console.warn(
+      'AstroBaaS: ADMIN_PASSWORD does not meet the default password policy '
+      + `(${problems.map((p) => p.code).join(', ')}). The bootstrap admin is created with it anyway; `
+      + 'change it from your profile, where the policy applies.',
+    );
+  }
+}
+
 /** The password the bootstrap admin is created with, and whether it is generated. */
 function bootstrapPassword(): { password: string; generated: boolean } {
   const fromEnv = (process.env.ADMIN_PASSWORD || '').trim();
-  if (fromEnv) return { password: fromEnv, generated: false };
+  if (fromEnv) {
+    warnIfWeakBootstrapPassword(fromEnv);
+    return { password: fromEnv, generated: false };
+  }
 
   // Outside development, never fall back to a well-known string. A random
   // password printed once is strictly better than a shared secret: the operator
@@ -259,6 +289,7 @@ export function makeDefaultData(): DatabaseSchema {
     auditEvents: [],
     consentReceipts: [],
     consentLedger: [],
+    downloadLog: [],
     emailLog: [],
     products: [],
     brands: [],

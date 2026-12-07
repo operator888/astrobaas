@@ -18,7 +18,7 @@ export const profile = {
 
   'admin.profile.passwordHeading': 'Passwort ändern',
   'admin.profile.newPassword': 'Neues Passwort',
-  'admin.profile.passwordHint': 'Mindestens 8 Zeichen.',
+  'admin.profile.passwordHint': 'Mindestens {min} Zeichen. Am besten eine lange Passphrase; häufige Passwörter, Ihre E-Mail-Adresse und Ihre letzten Passwörter werden abgelehnt.',
   'admin.profile.confirmPassword': 'Passwort bestätigen',
   'admin.profile.updatePassword': 'Passwort aktualisieren',
 
@@ -44,7 +44,7 @@ export const profile = {
   // Browser-side (window.t): no plural support, so nothing here takes a count.
   'admin.profile.saveFailed': 'Speichern fehlgeschlagen: {error}',
   'admin.profile.profileUpdated': 'Profil aktualisiert.',
-  'admin.profile.passwordTooShort': 'Das Passwort muss mindestens 8 Zeichen lang sein.',
+  'admin.profile.passwordTooShort': 'Das Passwort muss mindestens {min} Zeichen lang sein.',
   'admin.profile.passwordMismatch': 'Die Passwörter stimmen nicht überein.',
   'admin.profile.passwordChangeFailed': 'Passwortänderung fehlgeschlagen: {error}',
   'admin.profile.passwordUpdated': 'Passwort aktualisiert.',

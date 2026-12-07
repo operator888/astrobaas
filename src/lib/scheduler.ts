@@ -33,7 +33,6 @@ import {
 } from './scheduler-util';
 import { flushViews } from './views';
 import { Leadership, type LeadershipState } from './lease';
-import { escapeHtml } from './escape-html';
 
 let started = false;
 let timer: ReturnType<typeof setInterval> | null = null;
@@ -230,6 +229,10 @@ export function startScheduler(env: NodeJS.ProcessEnv = process.env): void {
         const { reminded } = await sweepRecoveryReminders();
         const { notified: restocked } = await sweepStockWaitlist();
         await import('./media/private-files-sweep').then((m) => m.sweepOrphanFormUploads()).catch((err) => console.error('Orphan upload sweep failed:', err instanceof Error ? err.message : err));
+        // The download log's retention (downloads_log_retention_days, 730 by
+        // default): rows older than the window are deleted. At most hourly;
+        // never throws (commerce/download-log.ts).
+        await import('./commerce/download-log').then((m) => m.sweepDownloadLog()).catch((err) => console.error('Download log purge failed:', err instanceof Error ? err.message : err));
         const { cancelled } = await sweepAbandonedOrders();
         // The short hold on unpaid ONLINE payments (minutes, not days).
         const { expired } = await sweepPaymentHolds();
@@ -734,14 +737,21 @@ export async function sweepStockWaitlist(
 
   // The background send: see sendBackgroundEmail — a minute's wait for the
   // server to answer each notice, not ten, because the sweep waits behind them.
-  const [{ sendBackgroundEmail }, { renderEmailTemplate, emailTemplateKey }] = await Promise.all([
+  const [{ sendBackgroundEmail }, { renderTemplateFromSettings }, { resolveEmailLocale }, { emailStrings }, layout] = await Promise.all([
     import('./email'),
     import('./email-templates'),
+    import('./email-locale'),
+    import('./commerce/email-strings'),
+    import('./email-layout'),
   ]);
   const settingRows = await LocalDB.getSettings();
   const map: Record<string, unknown> = {};
   for (const r of settingRows) map[r.key] = r.value;
-  const siteTitle = typeof map.site_title === 'string' ? map.site_title : 'The shop';
+  // The email language: the subject template for it, and the built-in body
+  // in it.
+  const locale = resolveEmailLocale(map);
+  const S = emailStrings(locale);
+  const siteTitle = typeof map.site_title === 'string' && map.site_title.trim() ? map.site_title : S.fallbackShop;
   const origin = typeof map.site_url === 'string' && map.site_url.trim()
     ? map.site_url.trim().replace(/\/$/, '')
     : (process.env.SITE_URL ?? '').replace(/\/$/, '');
@@ -767,28 +777,29 @@ export async function sweepStockWaitlist(
     notified += 1;
     try {
       const link = origin ? `${origin}/shop/${encodeURIComponent(product.slug)}` : '';
-      const rendered = renderEmailTemplate('stock_back', {
+      const rendered = renderTemplateFromSettings('stock_back', {
         site_title: siteTitle,
         product_name: product.name,
         product_url: link,
-      }, map[emailTemplateKey('stock_back')]);
-      const text = [
-        `${product.name} is back in stock.`,
-        '',
-        link ? link : '',
-        '',
-        siteTitle,
-      ].filter((l) => l !== undefined).join('\n');
+      }, map, { locale });
+      const lead = S.stockBack(product.name);
+      const text = [lead, '', link, '', layout.emailFooterText({ shop: siteTitle, siteUrl: origin, replyNote: S.replyNote })]
+        .join('\n').replace(/\n{3,}/g, '\n\n');
       await sendBackgroundEmail({
         to: row.email,
-        subject: rendered?.subject || `${siteTitle} — ${product.name} is back in stock`,
+        subject: rendered?.subject || `${siteTitle} — ${product.name}`,
         text,
-        // Escaped: the product name and site title are text typed into the
-        // admin, and this is HTML a customer's mail client renders. A name like
-        // `Frames <b>50% off</b>` (or worse) used to arrive as markup.
-        html: `<p><strong>${escapeHtml(product.name)}</strong> is back in stock.</p>`
-          + (link ? `<p><a href="${escapeHtml(link)}">View it</a></p>` : '')
-          + `<p>${escapeHtml(siteTitle)}</p>`,
+        // Escaped by the layout helpers: the product name and site title are
+        // text typed into the admin, and this is HTML a customer's mail client
+        // renders. A name like `Frames <b>50% off</b>` (or worse) used to
+        // arrive as markup.
+        html: layout.emailLayoutHtml({
+          lang: locale,
+          shop: siteTitle,
+          siteUrl: origin || undefined,
+          replyNote: S.replyNote,
+          bodyHtml: layout.paragraphHtml(lead) + (link ? layout.buttonHtml(link, S.stockBackButton) : ''),
+        }),
       });
     } catch (err) {
       console.error('Back-in-stock notice failed:', err instanceof Error ? err.message : err);
@@ -832,15 +843,18 @@ export async function sweepRecoveryReminders(
   if (due.length === 0) return { reminded: 0 };
 
   // The background send, like the restock notices: see sendBackgroundEmail.
-  const [{ sendBackgroundEmail }, { buildRecoveryNotice }, { renderEmailTemplate, emailTemplateKey },
-         { manualInstructions }, { defaultLocale }] = await Promise.all([
+  const [{ sendBackgroundEmail }, { buildRecoveryNotice }, { storedTemplateValue },
+         { manualInstructions }, { resolveEmailLocale }] = await Promise.all([
     import('./email'),
     import('./commerce/recovery-notice'),
     import('./email-templates'),
     import('./payments/registry'),
-    import('./i18n'),
+    import('./email-locale'),
   ]);
   const siteTitle = typeof map.site_title === 'string' ? map.site_title : undefined;
+  const siteUrl = typeof map.site_url === 'string' && map.site_url.trim() ? map.site_url.trim() : process.env.SITE_URL;
+  const locale = resolveEmailLocale(map);
+  const template = storedTemplateValue('order_recovery', locale, map);
 
   let reminded = 0;
   for (const order of due as never as import('../core/models').Order[]) {
@@ -856,15 +870,13 @@ export async function sweepRecoveryReminders(
       const daysLeft = Number.isFinite(created)
         ? Math.max(0, Math.ceil(abandonment.days - (nowMs - created) / 86_400_000))
         : undefined;
-      const rendered = renderEmailTemplate('order_recovery', {
-        site_title: siteTitle ?? 'Your order',
-        order_number: String(order.number ?? order.id),
-      }, map[emailTemplateKey('order_recovery')]);
       const msg = buildRecoveryNotice(order, {
         siteTitle,
-        subject: rendered?.subject,
+        siteUrl,
+        locale,
+        template,
         daysLeft,
-        instructions: manualInstructions(String(order.payment_method ?? ''), map, defaultLocale()),
+        instructions: manualInstructions(String(order.payment_method ?? ''), map, locale),
       });
       if (msg) await sendBackgroundEmail(msg);
     } catch (err) {

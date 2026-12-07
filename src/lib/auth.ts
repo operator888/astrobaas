@@ -299,7 +299,7 @@ function getSecret(): string {
 /* ---------- user serialization ---------- */
 
 /** A user object safe to send over the API / embed in a page. */
-export type PublicUser = Omit<User, 'password_hash' | 'password_salt' | 'two_factor' | 'revoked_sessions'> & {
+export type PublicUser = Omit<User, 'password_hash' | 'password_salt' | 'password_history' | 'two_factor' | 'revoked_sessions'> & {
   two_factor_enabled: boolean;
 };
 
@@ -313,9 +313,11 @@ export type PublicUser = Omit<User, 'password_hash' | 'password_salt' | 'two_fac
  * is bookkeeping about the account's sign-ins that no client has a use for.
  */
 export function toPublicUser(u: User): PublicUser {
-  const { password_hash, password_salt, two_factor, revoked_sessions, ...rest } = u;
+  const { password_hash, password_salt, password_history, two_factor, revoked_sessions, ...rest } = u;
   void password_hash;
   void password_salt;
+  // Old password hashes are still password hashes (password policy).
+  void password_history;
   void revoked_sessions;
   return { ...rest, two_factor_enabled: !!two_factor?.enabled };
 }
@@ -411,6 +413,14 @@ export interface SessionPayload {
    * every live shop's staff out on deploy.
    */
   jti?: string;
+  /**
+   * Set only on a session minted by "switch user" (C-141): the id of the ADMIN
+   * acting as this user. Signed into the token, so it cannot be dropped the
+   * way the separate switch-back cookie can — anything that must not be done
+   * by an admin wearing someone else's session (choosing that person's
+   * password, which would answer questions about their old ones) asks this.
+   */
+  act?: string;
 }
 
 function b64url(buf: Buffer | string): string {
@@ -428,6 +438,7 @@ export function signSession(payload: Omit<SessionPayload, 'iat' | 'exp' | 'sv'> 
     iat: Date.now(),
     exp: Date.now() + SESSION_TTL_MS,
     jti: crypto.randomBytes(12).toString('base64url'),
+    ...(payload.act ? { act: payload.act } : {}),
   };
   const body = b64url(JSON.stringify(full));
   const sig = crypto.createHmac('sha256', getSecret()).update(body).digest('base64url');
@@ -457,6 +468,7 @@ export function verifySession(token: string | undefined | null): SessionPayload 
   if (!payload.uid || !payload.role) return null;
   if (typeof payload.sv !== 'number') payload.sv = 0; // legacy tokens
   if (payload.jti !== undefined && typeof payload.jti !== 'string') return null;
+  if (payload.act !== undefined && typeof payload.act !== 'string') return null;
   return payload;
 }
 

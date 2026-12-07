@@ -24,6 +24,7 @@ export const chrome = {
   'admin.chrome.categories': 'Categories',
   'admin.chrome.products': 'Products',
   'admin.chrome.orders': 'Orders',
+  'admin.chrome.invoices': 'Invoices',
   'admin.chrome.customers': 'Customers',
   'admin.chrome.coupons': 'Coupons',
   'admin.chrome.media': 'Media',
